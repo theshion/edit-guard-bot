@@ -7,7 +7,7 @@ umask 077
 ENVFILE=$(mktemp)
 trap 'rm -f "$ENVFILE"' EXIT
 docker inspect editguard --format '{{range .Config.Env}}{{println .}}{{end}}' \
-  | grep -E '^(BOT_TOKEN|NSFW_THRESHOLD|CLIP_PORN|CLIP_GORE|CLIP_DRUGS)=' > "$ENVFILE" || true
+  | grep -E '^(BOT_TOKEN|NSFW_THRESHOLD|NSFW_MODEL_MIN|NSFW_CORROBORATE|CLIP_GORE|CLIP_DRUGS|CLIP_GORE_SIM|CLIP_DRUGS_SIM)=' > "$ENVFILE" || true
 [ -f .env ] && cat .env >> "$ENVFILE"
 grep -q '^BOT_TOKEN=' "$ENVFILE" || { echo "BOT_TOKEN not found in the running container or .env"; exit 1; }
 git pull

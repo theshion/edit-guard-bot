@@ -43,12 +43,13 @@ DB_PATH = os.environ.get("DB_PATH", "bot.db")
 MAX_DELAY = 48 * 3600
 LOG_RETENTION = 48 * 3600  # how long message IDs are remembered for /purgeuser
 PACK_LEARN_SCORE = 0.7  # a sticker this explicit gets its whole pack blocked
-# CLIP category probability needed to act (see vision.py). Raise if you see false alarms.
-CLIP_MIN = {
-    "porn": float(os.environ.get("CLIP_PORN", "0.6")),
-    "gore": float(os.environ.get("CLIP_GORE", "0.55")),
-    "drugs": float(os.environ.get("CLIP_DRUGS", "0.65")),
+# Score needed to act on each model's verdict (see vision.py). Raise if you see false alarms.
+MEDIA_MIN = {
+    "explicit": float(os.environ.get("NSFW_MODEL_MIN", "0.8")),
+    "gore": float(os.environ.get("CLIP_GORE", "0.6")),
+    "drugs": float(os.environ.get("CLIP_DRUGS", "0.6")),
 }
+CORROBORATE = float(os.environ.get("NSFW_CORROBORATE", "0.5"))
 MAX_DOWNLOAD = 20_000_000  # bots can't download bigger files
 STRIKE_WINDOW = 24 * 3600
 AUTO_MUTE = 24 * 3600
@@ -357,7 +358,7 @@ def _scan_sync(raw, workdir, want):
     return vision.analyse(vision.prepare_frames(raw, workdir), want)
 
 
-async def scan_media(msg, want=("nudity", "porn", "gore", "drugs")) -> dict:
+async def scan_media(msg, want=("nudity", "explicit", "gore", "drugs")) -> dict:
     """Download the message's media (several frames for videos/GIFs) and score it."""
     sources = _media_sources(msg)
     if not sources:
@@ -386,13 +387,16 @@ async def scan_media(msg, want=("nudity", "porn", "gore", "drugs")) -> dict:
 def media_decision(scores: dict, checks) -> tuple:
     """-> (kind, reason, score) for the first check that fires, else None."""
     if "nsfw" in checks:
-        if scores.get("nudity", 0) > 0:
+        # NudeNet alone mistakes doughnuts and apples for breasts: when the classifier is
+        # installed it has to agree (CORROBORATE) before a NudeNet hit counts.
+        agrees = not scores.get("classifier") or scores.get("explicit", 0) >= CORROBORATE
+        if scores.get("nudity", 0) > 0 and agrees:
             return "nsfw", "nudity", scores["nudity"]
-        if scores.get("porn", 0) >= CLIP_MIN["porn"]:
-            return "nsfw", "explicit content", scores["porn"]
-    if "gore" in checks and scores.get("gore", 0) >= CLIP_MIN["gore"]:
+        if scores.get("explicit", 0) >= MEDIA_MIN["explicit"]:
+            return "nsfw", "explicit content", scores["explicit"]
+    if "gore" in checks and scores.get("gore", 0) >= MEDIA_MIN["gore"]:
         return "gore", "graphic violence", scores["gore"]
-    if "drugs" in checks and scores.get("drugs", 0) >= CLIP_MIN["drugs"]:
+    if "drugs" in checks and scores.get("drugs", 0) >= MEDIA_MIN["drugs"]:
         return "drugs", "drugs", scores["drugs"]
     return None
 
@@ -679,7 +683,7 @@ async def media_verdict(msg, s, context, force: bool = False):
         return None
     want = {"gore", "drugs"} & checks
     if "nsfw" in checks:
-        want |= {"nudity", "porn"}
+        want |= {"nudity", "explicit"}
     verdict = media_decision(await scan_media(msg, want), checks)
     if not verdict:
         return None
@@ -1097,14 +1101,15 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = [f"<b>Media scan</b> · {scores.get('frames', 0)} frame(s)"]
     if models["nudity"]:
         lines.append(f"Nudity (NudeNet): {_bar(scores.get('nudity', 0), 0.01)}")
+    if models["explicit"]:
+        lines.append(f"Explicit (classifier): {_bar(scores.get('explicit', 0), MEDIA_MIN['explicit'])}")
     if models["clip"]:
         lines += [
-            f"Explicit (CLIP): {_bar(scores.get('porn', 0), CLIP_MIN['porn'])}",
-            f"Gore: {_bar(scores.get('gore', 0), CLIP_MIN['gore'])}",
-            f"Drugs: {_bar(scores.get('drugs', 0), CLIP_MIN['drugs'])}",
+            f"Gore: {_bar(scores.get('gore', 0), MEDIA_MIN['gore'])}",
+            f"Drugs: {_bar(scores.get('drugs', 0), MEDIA_MIN['drugs'])}",
         ]
-    else:
-        lines.append("<i>Gore/drug model not installed — rebuild with ./update.sh.</i>")
+    if not (models["explicit"] and models["clip"]):
+        lines.append("<i>Some models aren't installed — rebuild with ./update.sh.</i>")
     if target.sticker and target.sticker.set_name:
         name = target.sticker.set_name
         state = "blocked" if pack_blocked(msg.chat_id, name) else (

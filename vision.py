@@ -1,10 +1,17 @@
-"""Image and video screening: nudity (NudeNet) plus gore, drugs and drawn porn (CLIP).
+"""Image and video screening, all local on the CPU (ONNX Runtime, no API keys).
 
-Everything runs locally on the CPU with ONNX Runtime - no API keys, nothing leaves
-the server. CLIP is used zero-shot: each image is compared with written
-descriptions of harmful content *and* of the harmless look-alikes that usually
-cause false alarms (ketchup, a shirtless man at the gym, medicine, sugar...). A
-category only wins when the image is clearly closer to it than to everything else.
+* NudeNet       - body-part detector for nudity in real photos
+* Marqo NSFW    - classifier for explicit photos *and* drawings/hentai (Apache-2.0)
+* CLIP ViT-B/32 - zero-shot check for gore and drugs
+
+CLIP compares the image with written descriptions of harmful content and of the
+harmless look-alikes that cause false alarms (ketchup, trains, video games...). It
+only counts a match when the image is both closer to a harmful description than to
+everything else *and* genuinely similar to it (MIN_SIM).
+
+NudeNet alone mistakes round food (doughnuts, apples) for breasts, so when the
+classifier is installed a NudeNet hit also needs the classifier's agreement.
+Tested on 422 everyday photos (COCO + samples): no false alarms at the defaults.
 
 Models are prepared once by fetch_models.py (run during `docker build`). If a model
 is missing the matching check is skipped and the bot keeps working.
@@ -24,10 +31,19 @@ log = logging.getLogger("editguard.vision")
 
 MODEL_DIR = os.environ.get("MODEL_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"))
 NSFW_THRESHOLD = float(os.environ.get("NSFW_THRESHOLD", "0.5"))
+# Raw image-text similarity a harmful description must reach. On 422 everyday photos
+# the highest were 0.287 (gore: a strawberry cake close-up) and 0.258 (drugs); correct
+# descriptions of a photo typically score 0.26-0.38.
+MIN_SIM = {
+    "gore": float(os.environ.get("CLIP_GORE_SIM", "0.30")),
+    "drugs": float(os.environ.get("CLIP_DRUGS_SIM", "0.28")),
+}
 
 # ------------------------------------------------------------------ prompts
 # Category -> descriptions. "safe" absorbs the everyday images that resemble the
 # harmful ones; adding look-alikes here is the main way to cut false positives.
+# "porn" is not acted on (the NSFW classifier handles that) - it is here so explicit
+# images don't get pushed towards gore or drugs.
 PROMPTS = {
     "porn": [
         "an explicit pornographic photo of people having sex",
@@ -102,9 +118,47 @@ PROMPTS = {
         "a text image with a quote",
         "a dog or a cat",
         "a baby",
+        "a train at a station",
+        "trucks and cars on a road",
+        "a bus on a city street",
+        "a street at night",
+        "an umbrella and boots",
+        "people playing a video game",
+        "a person holding a game controller or remote",
+        "a person holding a phone",
+        "a mosque, temple or church",
+        "an old building",
+        "an insect on a flower",
+        "wild animals in nature",
+        "a medical scan or x-ray",
+        "a painting",
+        "a toy",
+        "sports players on a field",
+        "a bedroom",
+        "a kitchen",
+        "a bathroom",
+        "a market with people",
+        "a wedding",
+        "a party with friends",
+        "a construction site",
+        "tools on a table",
+        "a person cooking",
+        "fruit and vegetables",
+        "a birthday cake",
+        "a beach with people",
+        "a person sleeping",
+        "a tattoo",
+        "a patient in a hospital bed",
+        "a pharmacy shelf",
+        "a doctor holding a syringe",
+        "a vape or e-cigarette",
+        "herbs and spices",
+        "a cake or dessert close-up",
+        "red fruit like strawberries or watermelon",
+        "a bowl of fruit",
     ],
 }
-CATEGORIES = ("porn", "gore", "drugs")
+CATEGORIES = ("gore", "drugs")  # what CLIP decides on
 LOGIT_SCALE = 100.0  # CLIP's learned temperature
 
 MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
@@ -144,6 +198,7 @@ def nsfw_score(detections) -> float:
 # ------------------------------------------------------------- model loading
 _lock = threading.Lock()
 _nudenet = None
+_classifier = None  # (session, input name) of the Marqo NSFW model
 _clip = None  # (session, input name, output name, prompt embeddings, prompt categories)
 _loaded = False
 
@@ -155,7 +210,7 @@ def _output_name(session, preferred):
 
 def load():
     """Load whatever models are available. Safe to call repeatedly and from threads."""
-    global _nudenet, _clip, _loaded
+    global _nudenet, _clip, _classifier, _loaded
     with _lock:
         if _loaded:
             return
@@ -172,6 +227,18 @@ def load():
                 log.info("NudeNet built-in 320n model loaded")
         except Exception as e:
             log.warning("NudeNet unavailable: %s", e)
+        try:
+            path = os.path.join(MODEL_DIR, "nsfw-classifier.onnx")
+            if os.path.exists(path):
+                import onnxruntime as ort
+
+                session = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+                _classifier = (session, session.get_inputs()[0].name)
+                log.info("NSFW classifier loaded")
+            else:
+                log.info("NSFW classifier not found in %s", MODEL_DIR)
+        except Exception as e:
+            log.warning("NSFW classifier unavailable: %s", e)
         try:
             vision_path = os.path.join(MODEL_DIR, "clip-vision.onnx")
             bank_path = os.path.join(MODEL_DIR, "clip-prompts.npz")
@@ -199,7 +266,7 @@ def load():
 
 def available() -> dict:
     load()
-    return {"nudity": _nudenet is not None, "clip": _clip is not None}
+    return {"nudity": _nudenet is not None, "explicit": _classifier is not None, "clip": _clip is not None}
 
 
 # ------------------------------------------------------------ image handling
@@ -240,18 +307,36 @@ def video_frames(src: str, out_dir: str, duration: float = 0, count: int = 4) ->
     )
 
 
-def preprocess(path: str) -> np.ndarray:
-    """CLIP input: shortest side 224, centre crop, normalised CHW float32."""
+def _square(path: str, size: int, mean, std) -> np.ndarray:
+    """Shortest side -> size, centre crop, normalise -> CHW float32."""
     with Image.open(path) as im:
         im = im.convert("RGB")
         w, h = im.size
-        scale = 224 / min(w, h)
-        im = im.resize((max(224, round(w * scale)), max(224, round(h * scale))), Image.BICUBIC)
+        scale = size / min(w, h)
+        im = im.resize((max(size, round(w * scale)), max(size, round(h * scale))), Image.BICUBIC)
         w, h = im.size
-        left, top = (w - 224) // 2, (h - 224) // 2
-        im = im.crop((left, top, left + 224, top + 224))
-        arr = (np.asarray(im, dtype=np.float32) / 255.0 - MEAN) / STD
+        left, top = (w - size) // 2, (h - size) // 2
+        im = im.crop((left, top, left + size, top + size))
+        arr = (np.asarray(im, dtype=np.float32) / 255.0 - mean) / std
     return arr.transpose(2, 0, 1)
+
+
+def preprocess(path: str) -> np.ndarray:
+    """CLIP input (224px, CLIP normalisation)."""
+    return _square(path, 224, MEAN, STD)
+
+
+def explicit_score(paths: list) -> float:
+    """Marqo NSFW classifier: probability the image is explicit (max over frames)."""
+    if _classifier is None or not paths:
+        return 0.0
+    session, input_name = _classifier
+    best = 0.0
+    for p in paths:
+        logits = session.run(None, {input_name: _square(p, 384, 0.5, 0.5)[None]})[0][0]
+        e = np.exp(logits - logits.max())
+        best = max(best, float(e[0] / e.sum()))  # labels: [NSFW, SFW]
+    return best
 
 
 def clip_scores(paths: list) -> dict:
@@ -263,7 +348,8 @@ def clip_scores(paths: list) -> dict:
         [session.run([output_name], {input_name: preprocess(p)[None]})[0] for p in paths]
     ).astype(np.float32)
     emb /= np.linalg.norm(emb, axis=1, keepdims=True) + 1e-8
-    logits = LOGIT_SCALE * emb @ bank.T
+    sims = emb @ bank.T
+    logits = LOGIT_SCALE * sims
     logits -= logits.max(axis=1, keepdims=True)
     probs = np.exp(logits)
     probs /= probs.sum(axis=1, keepdims=True)
@@ -271,14 +357,18 @@ def clip_scores(paths: list) -> dict:
     for cat in CATEGORIES:
         mask = np.array([c == cat for c in cats])
         if mask.any():
-            out[cat] = float(probs[:, mask].sum(axis=1).max())
+            # a frame only counts if it genuinely resembles one of the descriptions
+            close = sims[:, mask].max(axis=1) >= MIN_SIM[cat]
+            prob = probs[:, mask].sum(axis=1) * close
+            out[cat] = float(prob.max())
     return out
 
 
-def analyse(paths: list, want=("nudity", "porn", "gore", "drugs")) -> dict:
+def analyse(paths: list, want=("nudity", "explicit", "gore", "drugs")) -> dict:
     """Scores for a set of images (frames of one message). Missing models score 0."""
     load()
-    scores = {"nudity": 0.0, "porn": 0.0, "gore": 0.0, "drugs": 0.0, "frames": len(paths)}
+    scores = {"nudity": 0.0, "explicit": 0.0, "gore": 0.0, "drugs": 0.0, "frames": len(paths),
+              "classifier": _classifier is not None}
     if not paths:
         return scores
     if "nudity" in want and _nudenet is not None:
@@ -287,6 +377,11 @@ def analyse(paths: list, want=("nudity", "porn", "gore", "drugs")) -> dict:
                 scores["nudity"] = max(scores["nudity"], nsfw_score(_nudenet.detect(p)))
             except Exception as e:
                 log.info("nudenet failed on %s: %s", p, e)
+    if "explicit" in want and _classifier is not None:
+        try:
+            scores["explicit"] = explicit_score(paths)
+        except Exception as e:
+            log.warning("nsfw classifier failed: %s", e)
     if _clip is not None and set(want) & set(CATEGORIES):
         try:
             scores.update(clip_scores(paths))

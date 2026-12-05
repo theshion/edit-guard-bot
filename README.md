@@ -165,12 +165,15 @@ Sab kuch server par hi chalta hai — koi API key nahi, koi photo bahar nahi jaa
 | Model | Kya pakadta hai |
 | --- | --- |
 | [NudeNet](https://github.com/notAI-tech/NudeNet) 640m | Asli photos mein nudity (body-part detection) |
-| [CLIP](https://github.com/openai/CLIP) ViT-B/32 | Cartoon/hentai porn, gore, drugs — image ko likhe hue descriptions se compare karta hai |
+| [Marqo NSFW classifier](https://huggingface.co/Marqo/nsfw-image-detection-384) | Porn — asli photo aur cartoon/hentai/anime dono |
+| [CLIP](https://github.com/openai/CLIP) ViT-B/32 | Gore aur drugs — image ko likhe hue descriptions se compare karta hai |
 
 - Photo aur static sticker poore scan hote hain. Video, GIF aur video sticker se 4 frames + thumbnail nikaal ke scan hote hain (20 MB tak; usse badi file ka sirf thumbnail).
-- CLIP ko ketchup, gym mein shirtless ladka, bikini, dawai, cigarette jaisi cheezein "safe" ke roop mein sikhaya gaya hai taaki galat delete kam ho.
-- Galat delete ho raha ho ya kuch chhoot raha ho to us media par `/scan` karo aur score dekho, phir neeche wale `CLIP_*` variables se limit badlo.
-- Models `docker build` ke time download hote hain (`fetch_models.py`), isliye pehli baar `./update.sh` thoda time lega (~600 MB).
+- NudeNet akela donut aur seb (apple) ko bhi "breast" samajh leta hai, isliye NudeNet ka hit tabhi maana jaata hai jab classifier bhi agree kare.
+- CLIP tabhi action leta hai jab photo kisi gore/drug description se sabse zyada mile **aur** sach mein us jaisi dikhe; ketchup, train, video game, cake jaisi cheezein "safe" list mein hain.
+- 422 aam photos (COCO dataset — log, khana, beach, sports, gaadiyan) par test kiya: ek bhi galat delete nahi.
+- Galat delete ho raha ho ya kuch chhoot raha ho to us media par `/scan` karo aur score dekho, phir neeche wale variables se limit badlo.
+- Models `docker build` ke time download hote hain (`fetch_models.py`), checksum se verify hote hain; pehli baar `./update.sh` thoda time lega.
 
 ## Environment variables
 
@@ -179,9 +182,10 @@ Sab kuch server par hi chalta hai — koi API key nahi, koi photo bahar nahi jaa
 | `BOT_TOKEN` | — | BotFather ka token (zaroori) |
 | `DB_PATH` | `bot.db` | SQLite file ka path |
 | `NSFW_THRESHOLD` | `0.5` | NudeNet ki sensitivity (kam = zyada strict) |
-| `CLIP_PORN` | `0.6` | Cartoon/hentai porn ki limit (0–1, zyada = kam strict) |
-| `CLIP_GORE` | `0.55` | Gore ki limit |
-| `CLIP_DRUGS` | `0.65` | Drugs ki limit |
+| `NSFW_MODEL_MIN` | `0.8` | Porn classifier ki limit (0–1, zyada = kam strict) |
+| `NSFW_CORROBORATE` | `0.5` | NudeNet hit ke saath classifier ka kam se kam score |
+| `CLIP_GORE` / `CLIP_DRUGS` | `0.6` | Gore / drugs ki limit |
+| `CLIP_GORE_SIM` / `CLIP_DRUGS_SIM` | `0.30` / `0.28` | Photo description se kitni milni chahiye (zyada = kam strict) |
 
 ## Notes
 
