@@ -220,9 +220,12 @@ def load():
 
             big = os.path.join(MODEL_DIR, "nudenet-640m.onnx")
             if os.path.exists(big):
-                _nudenet = NudeDetector(model_path=big, inference_resolution=640)
-                log.info("NudeNet 640m model loaded")
-            else:
+                try:
+                    _nudenet = NudeDetector(model_path=big, inference_resolution=640)
+                    log.info("NudeNet 640m model loaded")
+                except Exception as e:
+                    log.warning("NudeNet 640m model broken (%s) - using the built-in model", e)
+            if _nudenet is None:
                 _nudenet = NudeDetector()
                 log.info("NudeNet built-in 320n model loaded")
         except Exception as e:

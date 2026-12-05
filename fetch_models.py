@@ -15,8 +15,11 @@ CLIP = "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/6b7c523703ae
 MARQO = "https://huggingface.co/KanariKanaru/nsfw-image-detection-384-onnx/resolve/8edc47eedf74b30fd379673bc202fe3b754b1538/"
 FILES = {
     # name: (url, sha256 or None)
+    # NudeNet's official 640m weights (GitHub release v3.4-weights), mirrored on Hugging Face.
+    # The same checksum is published by two independent mirrors.
     "nudenet-640m.onnx": (
-        "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/640m.onnx", None),
+        "https://huggingface.co/SimonJoz/nudenet/resolve/2b20805bd4ab2a9edbbb99fa862f68411c00286a/640m.onnx",
+        "04fe3d77980780c1f8297dc6d7f942fd5b3abe6942a188f742a85241e4f634eb"),
     "nsfw-classifier.onnx": (
         MARQO + "model.onnx", "e9350e576608afe4b57a089ffeb0ebafa1389cdcea4882dd61df28c45f1c24d2"),
     "clip-vision.onnx": (
@@ -36,14 +39,22 @@ def sha256(path: str) -> str:
     return h.hexdigest()
 
 
+MIN_BYTES = 100_000  # anything smaller is an error page, not a model
+
+
 def fetch(name: str, url: str, digest) -> bool:
     dst = os.path.join(vision.MODEL_DIR, name)
-    if os.path.exists(dst) and os.path.getsize(dst) > 0 and (not digest or sha256(dst) == digest):
-        return True
+    min_bytes = MIN_BYTES if name.endswith(".onnx") else 1
+    if os.path.exists(dst):
+        if os.path.getsize(dst) >= min_bytes and (not digest or sha256(dst) == digest):
+            return True
+        os.remove(dst)  # broken or outdated copy
     print(f"downloading {name} ...", flush=True)
     part = dst + ".part"
     try:
         urllib.request.urlretrieve(url, part)
+        if os.path.getsize(part) < min_bytes:
+            raise ValueError(f"download too small ({os.path.getsize(part)} bytes) - file rejected")
         if digest and sha256(part) != digest:
             raise ValueError("checksum mismatch - file rejected")
         os.replace(part, dst)
