@@ -4,7 +4,7 @@ Telegram groups ke liye automated protection aur moderation bot.
 
 - **Edit protection** — edited message hata deta hai (turant ya delay ke baad) aur user ko batata hai
 - **Media timer** — photo, video, sticker, GIF, file, voice tay samay baad gayab
-- **Explicit-media filter** — adult sticker / photo / video / GIF apne aap hatata hai; 3 strike = ban, porn sticker packs poore block
+- **Media filters** — porn (asli + cartoon/hentai), gore aur drugs wali photo / sticker / video / GIF apne aap hatata hai; video ke kai frames scan hote hain; 3 strike = ban, porn sticker packs poore block
 - **Auto-moderation** — promotion/scam, DM baiting, incest, cuckold, sexual requests aur gande English words pakad kar delete / warn / mute / ban; har filter ka alag on/off
 - **Flood control** — sticker spam, message burst aur copy-paste repeat par 30 minute mute
 - **Content locks** — members ke links, forwards, files, videos, audio aur channel posts band
@@ -27,7 +27,10 @@ Jahan user chunna ho: uske message par reply karo, ya user ID / `@username` likh
 | `/settings` | Control panel |
 | `/editdelay 2m` | Edited message itni der baad hatega (`off` = turant) |
 | `/mediadelay 10m` | Media itni der baad hatega (`off` = band) |
-| `/nsfw on` / `off` | Explicit-media filter |
+| `/nsfw on` / `off` | Porn / nudity filter |
+| `/gore on` / `off` | Khoon-kharaba, laash, accident wali media |
+| `/drugs on` / `off` | Drugs wali media (cocaine, injection, ganja, pills...) |
+| `/scan` | Kisi media par reply karo — har filter ka score dikhata hai (kuch delete nahi hota) |
 | `/allowedit`, `/revokeedit` | Member ko edit ki chhoot do / wapas lo (locks aur blocklist se bhi chhoot) |
 | `/allowmedia`, `/revokemedia` | Member ka media kabhi na hate (timer aur filter dono se chhoot) |
 | `/allowlist` | Chhoot wale members ki list |
@@ -155,13 +158,30 @@ Naya code aane par update:
 ./update.sh
 ```
 
+## Media detection kaise kaam karta hai
+
+Sab kuch server par hi chalta hai — koi API key nahi, koi photo bahar nahi jaati.
+
+| Model | Kya pakadta hai |
+| --- | --- |
+| [NudeNet](https://github.com/notAI-tech/NudeNet) 640m | Asli photos mein nudity (body-part detection) |
+| [CLIP](https://github.com/openai/CLIP) ViT-B/32 | Cartoon/hentai porn, gore, drugs — image ko likhe hue descriptions se compare karta hai |
+
+- Photo aur static sticker poore scan hote hain. Video, GIF aur video sticker se 4 frames + thumbnail nikaal ke scan hote hain (20 MB tak; usse badi file ka sirf thumbnail).
+- CLIP ko ketchup, gym mein shirtless ladka, bikini, dawai, cigarette jaisi cheezein "safe" ke roop mein sikhaya gaya hai taaki galat delete kam ho.
+- Galat delete ho raha ho ya kuch chhoot raha ho to us media par `/scan` karo aur score dekho, phir neeche wale `CLIP_*` variables se limit badlo.
+- Models `docker build` ke time download hote hain (`fetch_models.py`), isliye pehli baar `./update.sh` thoda time lega (~600 MB).
+
 ## Environment variables
 
 | Variable | Default | Matlab |
 | --- | --- | --- |
 | `BOT_TOKEN` | — | BotFather ka token (zaroori) |
 | `DB_PATH` | `bot.db` | SQLite file ka path |
-| `NSFW_THRESHOLD` | `0.5` | Filter ki sensitivity (kam = zyada strict) |
+| `NSFW_THRESHOLD` | `0.5` | NudeNet ki sensitivity (kam = zyada strict) |
+| `CLIP_PORN` | `0.6` | Cartoon/hentai porn ki limit (0–1, zyada = kam strict) |
+| `CLIP_GORE` | `0.55` | Gore ki limit |
+| `CLIP_DRUGS` | `0.65` | Drugs ki limit |
 
 ## Notes
 
@@ -169,5 +189,5 @@ Naya code aane par update:
 - Bot ke apne messages 1 minute baad hat jaate hain (panel aur help 5 minute). Samay `/settings` → Housekeeping se badlo; report cards tab tak rehte hain jab tak admin action na le.
 - `/purgeuser` sirf wahi messages hata sakta hai jo bot ne pichhle 48 ghante mein dekhe hain.
 - Rules `automod.py` mein hain; `python test_automod.py` se test karo.
-- Explicit-media detection [NudeNet](https://github.com/notAI-tech/NudeNet) se locally hota hai. Video / GIF / animated sticker ka thumbnail scan hota hai, isliye detection 100% perfect nahi hai.
+- Media detection 100% perfect nahi hai — animated (.tgs) stickers ka sirf thumbnail scan hota hai, aur bahut chhoti ya dhundli cheezein chhoot sakti hain.
 - Bot copyrighted content ko khud nahi pehchaan sakta; locks aur blocklist se aap tay karte ho kya rokna hai.

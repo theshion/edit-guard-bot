@@ -4,9 +4,9 @@ import html
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import tempfile
-import threading
 import time
 from collections import deque
 
@@ -33,26 +33,23 @@ from telegram.ext import (
 )
 
 import automod
+import vision
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("editguard")
 
 DB_PATH = os.environ.get("DB_PATH", "bot.db")
-NSFW_THRESHOLD = float(os.environ.get("NSFW_THRESHOLD", "0.5"))
 MAX_DELAY = 48 * 3600
 LOG_RETENTION = 48 * 3600  # how long message IDs are remembered for /purgeuser
-# Minimum detector confidence per body-part class. Breasts and buttocks need more
-# certainty than genitals because shirtless men and swimwear are often misread.
-NSFW_MIN = {
-    "FEMALE_GENITALIA_EXPOSED": NSFW_THRESHOLD,
-    "MALE_GENITALIA_EXPOSED": NSFW_THRESHOLD,
-    "ANUS_EXPOSED": NSFW_THRESHOLD,
-    "FEMALE_BREAST_EXPOSED": max(NSFW_THRESHOLD, 0.6),
-    "BUTTOCKS_EXPOSED": max(NSFW_THRESHOLD, 0.65),
-}
-MALE_CONTEXT_MIN = 0.85  # when the picture is clearly of a man, a "breast" must be near-certain
 PACK_LEARN_SCORE = 0.7  # a sticker this explicit gets its whole pack blocked
+# CLIP category probability needed to act (see vision.py). Raise if you see false alarms.
+CLIP_MIN = {
+    "porn": float(os.environ.get("CLIP_PORN", "0.6")),
+    "gore": float(os.environ.get("CLIP_GORE", "0.55")),
+    "drugs": float(os.environ.get("CLIP_DRUGS", "0.65")),
+}
+MAX_DOWNLOAD = 20_000_000  # bots can't download bigger files
 STRIKE_WINDOW = 24 * 3600
 AUTO_MUTE = 24 * 3600
 FLOOD_MUTE = 30 * 60
@@ -116,6 +113,8 @@ CHAT_COLUMNS = {
     "notice_ttl": "INTEGER DEFAULT 0",
     "antiflood": "INTEGER DEFAULT 1",
     "nsfw_strikes": "INTEGER DEFAULT 3",
+    "gore": "INTEGER DEFAULT 1",
+    "drugs": "INTEGER DEFAULT 1",
 }
 # One action column per auto-moderation category: f_promo, f_dmbait, ...
 FILTER_COLUMNS = {cat: f"f_{cat}" for cat in automod.CATEGORIES}
@@ -316,90 +315,86 @@ async def reply(msg, text: str, markup=None, ttl: int = None):
 
 
 EDIT_NOTICE = "✏️ {} — edited messages aren't kept in this chat, so yours was removed."
-NSFW_NOTICE = "🔞 {} — that media was flagged as explicit and has been removed."
+MEDIA_NOTICE = "🔞 {} — that media was flagged as {} and has been removed."
+MEDIA_KINDS = {"nsfw": "explicit", "gore": "graphic violence", "drugs": "drug content"}
+nsfw_score = vision.nsfw_score
 LOCK_NOTICE = "🔒 {} — {} are switched off in this chat. Your message was removed."
 BLOCK_NOTICE = "⛔ {} — your message matched this chat's blocklist and was removed."
 
 
-# --------------------------------------------------------------- NSFW check
-_detector = None
-_scan_slot = asyncio.Semaphore(1)
+# ------------------------------------------------------------ media screening
+_scan_slot = asyncio.Semaphore(1)  # one scan at a time keeps CPU and memory in check
 
 
-def nsfw_score(detections) -> float:
-    """Confidence that an image is explicit (0 = clean), from NudeNet detections."""
-    classes = {d["class"] for d in detections}
-    # A man's bare chest is sometimes labelled as a female breast. If the image shows a
-    # male face or male chest and nothing female, only accept a near-certain detection.
-    male_context = bool(classes & {"MALE_BREAST_EXPOSED", "FACE_MALE"}) and not (
-        classes & {"FACE_FEMALE", "FEMALE_GENITALIA_EXPOSED", "FEMALE_BREAST_COVERED"}
-    )
-    best = 0.0
-    for d in detections:
-        need = NSFW_MIN.get(d["class"])
-        if need is None:
-            continue
-        if male_context and d["class"] in ("FEMALE_BREAST_EXPOSED", "BUTTOCKS_EXPOSED"):
-            need = max(need, MALE_CONTEXT_MIN)
-        if d["score"] >= need:
-            best = max(best, d["score"])
-    return best
-
-
-_detector_lock = threading.Lock()
-
-
-def _load_detector():
-    global _detector
-    with _detector_lock:
-        if _detector is not None:
-            return _detector
-        try:
-            from nudenet import NudeDetector
-
-            _detector = NudeDetector()
-        except Exception as e:
-            log.warning("could not load the explicit-media model: %s", e)
-    return _detector
-
-
-def _nsfw_sync(path: str) -> float:
-    detector = _load_detector()
-    return nsfw_score(detector.detect(path)) if detector else 0.0
-
-
-def _scannable(msg):
-    """Pick an image to scan: the media itself for stills, the thumbnail otherwise."""
+def _media_sources(msg) -> list:
+    """What to download for a scan -> [(file, 'image' | 'video', duration)]."""
     if msg.photo:
-        return msg.photo[-1]
-    if msg.sticker:
-        s = msg.sticker
-        return s.thumbnail if (s.is_animated or s.is_video) else s
+        return [(msg.photo[-1], "image", 0)]
+    out = []
+    st = msg.sticker
+    if st:
+        if st.is_video and (getattr(st, "file_size", 0) or 0) <= MAX_DOWNLOAD:
+            out.append((st, "video", 3))
+        elif not st.is_animated:
+            out.append((st, "image", 0))
+        if st.thumbnail and (st.is_animated or st.is_video):
+            out.append((st.thumbnail, "image", 0))
+        return out
     doc = msg.document
-    if doc and (doc.mime_type or "").startswith("image/") and (doc.file_size or 0) < 10_000_000:
-        return doc
-    media = msg.video or msg.animation or msg.video_note or doc
-    return getattr(media, "thumbnail", None)
+    mime = (doc.mime_type or "") if doc else ""
+    if doc and mime.startswith("image/") and (doc.file_size or 0) < 10_000_000:
+        return [(doc, "image", 0)]
+    media = msg.video or msg.animation or msg.video_note or (doc if mime.startswith("video/") else None)
+    if media and (getattr(media, "file_size", 0) or 0) <= MAX_DOWNLOAD:
+        out.append((media, "video", getattr(media, "duration", 0) or 0))
+    thumb = getattr(media or doc, "thumbnail", None)
+    if thumb:
+        out.append((thumb, "image", 0))
+    return out
 
 
-async def is_nsfw(msg) -> float:
-    """Scan the message's media -> explicit-content confidence (0 = clean)."""
-    target = _scannable(msg)
-    if target is None:
-        return 0.0
-    path = None
+def _scan_sync(raw, workdir, want):
+    return vision.analyse(vision.prepare_frames(raw, workdir), want)
+
+
+async def scan_media(msg, want=("nudity", "porn", "gore", "drugs")) -> dict:
+    """Download the message's media (several frames for videos/GIFs) and score it."""
+    sources = _media_sources(msg)
+    if not sources:
+        return {}
+    workdir = tempfile.mkdtemp(prefix="scan_")
     try:
-        fd, path = tempfile.mkstemp(suffix=".img")
-        os.close(fd)
-        await (await target.get_file()).download_to_drive(path)
-        async with _scan_slot:  # one scan at a time keeps CPU and memory in check
-            return await asyncio.to_thread(_nsfw_sync, path)
+        raw = []
+        for i, (obj, kind, duration) in enumerate(sources):
+            path = os.path.join(workdir, f"src_{i}")
+            try:
+                await (await obj.get_file()).download_to_drive(path)
+                raw.append((path, kind, duration))
+            except Exception as e:
+                log.info("download for scan failed: %s", e)
+        if not raw:
+            return {}
+        async with _scan_slot:
+            return await asyncio.to_thread(_scan_sync, raw, workdir, tuple(want))
     except Exception as e:  # never let a scan failure break the bot
-        log.warning("nsfw scan failed: %s", e)
-        return 0.0
+        log.warning("media scan failed: %s", e)
+        return {}
     finally:
-        if path and os.path.exists(path):
-            os.remove(path)
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def media_decision(scores: dict, checks) -> tuple:
+    """-> (kind, reason, score) for the first check that fires, else None."""
+    if "nsfw" in checks:
+        if scores.get("nudity", 0) > 0:
+            return "nsfw", "nudity", scores["nudity"]
+        if scores.get("porn", 0) >= CLIP_MIN["porn"]:
+            return "nsfw", "explicit content", scores["porn"]
+    if "gore" in checks and scores.get("gore", 0) >= CLIP_MIN["gore"]:
+        return "gore", "graphic violence", scores["gore"]
+    if "drugs" in checks and scores.get("drugs", 0) >= CLIP_MIN["drugs"]:
+        return "drugs", "drugs", scores["drugs"]
+    return None
 
 
 # ---------------------------------------------------------- content control
@@ -462,7 +457,8 @@ async def enforce_content(msg, s, context, terms) -> bool:
 # ---------------------------------------------------------- auto-moderation
 ACTION_ICON = {"delete": "🗑", "warn": "⚠️", "mute": "🔇", "ban": "🚫"}
 ACTION_LABEL = {"off": "Off", "delete": "Delete", "warn": "Warn", "mute": "Mute 24h", "ban": "Ban"}
-EXTRA_LABELS = {"flood": "Flooding", "nsfw": "Explicit media"}
+EXTRA_LABELS = {"flood": "Flooding", "nsfw": "Explicit media", "gore": "Graphic violence",
+                "drugs": "Drug content"}
 
 
 def category_label(category: str) -> str:
@@ -668,38 +664,44 @@ def pack_blocked(chat_id: int, set_name: str) -> bool:
 
 
 async def media_verdict(msg, s, context, force: bool = False):
-    """-> reason string when the media must go, else None.
+    """-> (kind, reason) when the media must go, else None. kind: nsfw | gore | drugs.
 
-    `force` scans even when the chat's explicit-media filter is off (used for /report).
+    `force` runs every check even when the chat has switched it off (used for /report).
     """
-    scan = s["nsfw"] or force
+    checks = {k for k in MEDIA_KINDS if s[k] or force}
     sticker = msg.sticker
     if sticker and sticker.set_name:
         if pack_blocked(msg.chat_id, sticker.set_name):
-            return "blocked sticker pack"
-        if scan and await pack_is_adult(context.bot, sticker.set_name):
-            return "adult sticker pack"
-    if not scan:
+            return "nsfw", "blocked sticker pack"
+        if "nsfw" in checks and await pack_is_adult(context.bot, sticker.set_name):
+            return "nsfw", "adult sticker pack"
+    if not checks:
         return None
-    score = await is_nsfw(msg)
-    if not score:
+    want = {"gore", "drugs"} & checks
+    if "nsfw" in checks:
+        want |= {"nudity", "porn"}
+    verdict = media_decision(await scan_media(msg, want), checks)
+    if not verdict:
         return None
-    if sticker and sticker.set_name and score >= PACK_LEARN_SCORE:
+    kind, reason, score = verdict
+    if kind == "nsfw" and sticker and sticker.set_name and score >= PACK_LEARN_SCORE:
         db.execute(
             "INSERT OR IGNORE INTO bad_packs VALUES(?,?,?,?)",
             (msg.chat_id, sticker.set_name.lower(), "auto", time.time()),
         )
-    return "explicit sticker" if sticker else "explicit media"
+    return kind, reason
 
 
-async def explicit_strike(msg, context, s, uid: int, reason: str, admin: bool = False) -> None:
-    """Remove explicit media; repeat offenders are banned after the chat's strike limit."""
+async def explicit_strike(msg, context, s, uid: int, verdict, admin: bool = False) -> None:
+    """Remove harmful media; repeat offenders are banned after the chat's strike limit."""
     bot, chat_id = context.bot, msg.chat_id
+    kind, reason = verdict
+    notice = MEDIA_NOTICE.format(mention_of(msg), MEDIA_KINDS[kind])
     limit = s["nsfw_strikes"]
     if msg.sender_chat or not limit or admin:
         if await delete(bot, chat_id, msg.message_id):
-            await notify(bot, chat_id, NSFW_NOTICE.format(mention_of(msg)))
-        log_filter(chat_id, uid, "", "nsfw", reason, "delete")
+            await notify(bot, chat_id, notice)
+        log_filter(chat_id, uid, "", kind, reason, "delete")
         return
     now = time.time()
     db.execute("INSERT INTO strikes VALUES(?,?,?)", (chat_id, uid, now))
@@ -709,16 +711,15 @@ async def explicit_strike(msg, context, s, uid: int, reason: str, admin: bool = 
     ).fetchone()[0]
     if count >= limit:
         db.execute("DELETE FROM strikes WHERE chat_id=? AND user_id=?", (chat_id, uid))
-        await punish(msg, context, uid, "ban", "nsfw", f"{reason} · strike {count} of {limit}")
+        await punish(msg, context, uid, "ban", kind, f"{reason} · strike {count} of {limit}")
         return
     if await delete(bot, chat_id, msg.message_id):
         await notify(
             bot,
             chat_id,
-            NSFW_NOTICE.format(mention_of(msg))
-            + f"\n<i>Strike {count} of {limit} — reaching {limit} within 24h means a ban.</i>",
+            notice + f"\n<i>Strike {count} of {limit} — reaching {limit} within 24h means a ban.</i>",
         )
-    log_filter(chat_id, uid, msg.from_user.first_name, "nsfw", reason, "delete")
+    log_filter(chat_id, uid, msg.from_user.first_name, kind, reason, "delete")
 
 
 # --------------------------------------------------------- message handlers
@@ -817,9 +818,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not media or is_authed(chat_id, uid, "media"):
         return
     if not (admin and s["nsfw_scope"] == "user"):
-        reason = await media_verdict(msg, s, context)
-        if reason:
-            await explicit_strike(msg, context, s, uid, reason, admin)
+        verdict = await media_verdict(msg, s, context)
+        if verdict:
+            await explicit_strike(msg, context, s, uid, verdict, admin)
             return
     if s["media_delay"] and not (admin and s["media_scope"] == "user"):
         schedule(chat_id, msg.message_id, s["media_delay"], "media")
@@ -1047,6 +1048,75 @@ async def cmd_nsfw(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if arg == "on"
         else "<b>Explicit-media filter disabled.</b>",
     )
+
+
+def _media_toggle(key: str, name: str, title: str, what: str):
+    @admin_only
+    async def handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg = update.effective_message
+        arg = context.args[0].lower() if context.args else ""
+        if arg in ("on", "off"):
+            set_setting(msg.chat_id, key, int(arg == "on"))
+            note = f"I'll remove {what}." if arg == "on" else "Other filters are unchanged."
+            return await reply(msg, f"<b>{title} switched {arg}.</b>\n{note}")
+        state = _state(settings(msg.chat_id)[key])
+        await reply(
+            msg,
+            f"<b>{title} is {state}.</b>\nSwitch it with <code>/{name} on</code> or "
+            f"<code>/{name} off</code>.",
+        )
+
+    return handler
+
+
+cmd_gore = _media_toggle(
+    "gore", "gore", "Gore filter", "photos, videos, GIFs and stickers showing graphic violence"
+)
+cmd_drugs = _media_toggle(
+    "drugs", "drugs", "Drug filter", "photos, videos, GIFs and stickers showing illegal drugs"
+)
+
+
+def _bar(value: float, need: float) -> str:
+    flag = " ⛔" if value >= need else ""
+    return f"<code>{value * 100:5.1f}%</code>{flag}"
+
+
+@admin_only
+async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show how the media filters score the replied media (nothing is removed)."""
+    msg = update.effective_message
+    target = msg.reply_to_message
+    if not target or not is_media(target):
+        return await reply(msg, "Reply to a photo, video, GIF or sticker with <code>/scan</code>.")
+    note = await reply(msg, "🔎 Scanning…")
+    scores = await scan_media(target)
+    models = vision.available()
+    s = settings(msg.chat_id)
+    verdict = media_decision(scores, {k for k in MEDIA_KINDS if s[k]}) if scores else None
+    lines = [f"<b>Media scan</b> · {scores.get('frames', 0)} frame(s)"]
+    if models["nudity"]:
+        lines.append(f"Nudity (NudeNet): {_bar(scores.get('nudity', 0), 0.01)}")
+    if models["clip"]:
+        lines += [
+            f"Explicit (CLIP): {_bar(scores.get('porn', 0), CLIP_MIN['porn'])}",
+            f"Gore: {_bar(scores.get('gore', 0), CLIP_MIN['gore'])}",
+            f"Drugs: {_bar(scores.get('drugs', 0), CLIP_MIN['drugs'])}",
+        ]
+    else:
+        lines.append("<i>Gore/drug model not installed — rebuild with ./update.sh.</i>")
+    if target.sticker and target.sticker.set_name:
+        name = target.sticker.set_name
+        state = "blocked" if pack_blocked(msg.chat_id, name) else (
+            "adult name" if await pack_is_adult(context.bot, name) else "ok")
+        lines.append(f"Sticker pack <code>{html.escape(name)}</code>: {state}")
+    outcome = f"would be removed ({MEDIA_KINDS[verdict[0]]})" if verdict else "would stay"
+    lines.append(f"\nResult with this chat's settings: <b>{outcome}</b>")
+    lines.append("<i>⛔ marks a score over the limit.</i>")
+    try:
+        await note.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    except TelegramError:
+        await reply(msg, "\n".join(lines))
 
 
 @admin_only
@@ -1549,9 +1619,9 @@ async def auto_review(target, context, uid: int) -> bool:
     if not is_authed(chat_id, uid, "edit") and await run_automod(target, context, s, uid):
         return True
     if is_media(target) and not is_authed(chat_id, uid, "media"):
-        reason = await media_verdict(target, s, context, force=True)
-        if reason:
-            await explicit_strike(target, context, s, uid, f"reported · {reason}")
+        verdict = await media_verdict(target, s, context, force=True)
+        if verdict:
+            await explicit_strike(target, context, s, uid, (verdict[0], f"reported · {verdict[1]}"))
             return True
     return False
 
@@ -1838,7 +1908,7 @@ CHOICES = {
     "media_scope": SCOPES,
     "nsfw_strikes": ((0, "Off"), (2, "2"), (3, "3"), (5, "5")),
 }
-TOGGLES = {"edit_on", "nsfw", "welcome_on", "clean_service", "antiflood"} | {
+TOGGLES = {"edit_on", "nsfw", "gore", "drugs", "welcome_on", "clean_service", "antiflood"} | {
     col for col, *_ in LOCKS.values()
 }
 SCOPE_LABEL = dict(SCOPES)
@@ -1905,9 +1975,10 @@ def panel_view(chat_id: int, panel: str, title: str = ""):
         ]
     elif panel == "nsfw":
         text = (
-            "<b>Explicit-media filter</b>\n"
-            "Every sticker, photo, video and GIF is scanned on arrival; explicit material "
-            "is removed automatically. Text isn't scanned.\n\n"
+            "<b>Media filters</b>\n"
+            "Every photo, sticker, GIF and video is scanned on arrival — several frames for "
+            "moving media. Explicit, gory and drug content is removed automatically.\n"
+            "Check any media with <code>/scan</code> (reply to it).\n\n"
             "Stickers from packs with adult names, and every pack caught sending explicit "
             "stickers, are blocked outright (/packs).\n\n"
             "<b>Strikes:</b> each removal counts as a strike; reaching the limit within 24 hours "
@@ -1916,6 +1987,7 @@ def panel_view(chat_id: int, panel: str, title: str = ""):
         )
         rows = [
             [_tbtn(panel, "nsfw", "Explicit-media filter", s)],
+            [_tbtn(panel, "gore", "Gore", s), _tbtn(panel, "drugs", "Drugs", s)],
             _label("Ban after strikes"),
             *_choices(panel, "nsfw_strikes", s, per_row=4),
             _label("Enforce on"),
@@ -1996,7 +2068,8 @@ def panel_view(chat_id: int, panel: str, title: str = ""):
             f"Edit protection — <b>{_state(s['edit_on'])}</b>, removes {fmt_duration(s['edit_delay'])}, "
             f"{SCOPE_LABEL[s['edit_scope']].lower()}\n"
             f"Media timer — <b>{media}</b>, {SCOPE_LABEL[s['media_scope']].lower()}\n"
-            f"Explicit-media filter — <b>{_state(s['nsfw'])}</b>, {SCOPE_LABEL[s['nsfw_scope']].lower()}\n"
+            f"Media filters — explicit <b>{_state(s['nsfw'])}</b>, gore <b>{_state(s['gore'])}</b>, "
+            f"drugs <b>{_state(s['drugs'])}</b>, {SCOPE_LABEL[s['nsfw_scope']].lower()}\n"
             f"Auto-moderation — <b>{sum(s[c] != 'off' for c in FILTER_COLUMNS.values())} of "
             f"{len(FILTER_COLUMNS)}</b> filters on, flood control {_state(s['antiflood'])}\n"
             f"Content locks — <b>{', '.join(active_locks) or 'none'}</b>\n"
@@ -2029,7 +2102,10 @@ HELP_SECTIONS = {
         "/settings — open the control panel\n"
         "/editdelay <code>2m</code> — wait before removing an edited message\n"
         "/mediadelay <code>10m</code> — remove media after a set time\n"
-        "/nsfw <code>on|off</code> — explicit-media filter\n\n"
+        "/nsfw <code>on|off</code> — explicit-media filter\n"
+        "/gore <code>on|off</code> — graphic-violence filter\n"
+        "/drugs <code>on|off</code> — drug-content filter\n"
+        "/scan — reply to media to see its scores\n\n"
         "<b>Exemptions</b>\n"
         "/allowedit — let a member edit their messages\n"
         "/revokeedit — take that back\n"
@@ -2280,6 +2356,9 @@ ADMIN_COMMANDS = [
     ("editdelay", "Set the delay before edited messages are removed"),
     ("mediadelay", "Set the media auto-remove timer"),
     ("nsfw", "Toggle the explicit-media filter"),
+    ("gore", "Toggle the gore filter"),
+    ("drugs", "Toggle the drug-content filter"),
+    ("scan", "Scan the replied media"),
     ("allowedit", "Let a member edit messages"),
     ("revokeedit", "Withdraw a member's edit exemption"),
     ("allowmedia", "Exempt a member's media from removal"),
@@ -2344,7 +2423,7 @@ PRIVATE_COMMANDS = [("start", "Get started"), ("help", "Browse all commands")]
 async def post_init(app: Application):
     """Publish the '/' command menus: a full list for admins, a short one for members."""
     # Load the explicit-media model now, in the background, so the first scan isn't slow.
-    asyncio.get_running_loop().run_in_executor(None, _load_detector)
+    asyncio.get_running_loop().run_in_executor(None, vision.load)
     as_commands = lambda items: [BotCommand(c, d) for c, d in items]  # noqa: E731
     bot = app.bot
     await bot.set_my_commands(as_commands(PRIVATE_COMMANDS), scope=BotCommandScopeAllPrivateChats())
@@ -2379,6 +2458,9 @@ def main():
         ("editdelay", "set_delay", "setdelay"): cmd_editdelay,
         ("mediadelay", "set_delaymedia", "setdelaymedia"): cmd_mediadelay,
         ("nsfw",): cmd_nsfw,
+        ("gore",): cmd_gore,
+        ("drugs",): cmd_drugs,
+        ("scan",): cmd_scan,
         ("allowedit", "auth"): _auth_command(
             "edit", True, "<b>Exemption granted.</b>\n{} can now edit messages freely."
         ),
