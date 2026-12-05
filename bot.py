@@ -667,15 +667,19 @@ def pack_blocked(chat_id: int, set_name: str) -> bool:
     ).fetchone() is not None
 
 
-async def media_verdict(msg, s, context):
-    """-> reason string when the media must go, else None."""
+async def media_verdict(msg, s, context, force: bool = False):
+    """-> reason string when the media must go, else None.
+
+    `force` scans even when the chat's explicit-media filter is off (used for /report).
+    """
+    scan = s["nsfw"] or force
     sticker = msg.sticker
     if sticker and sticker.set_name:
         if pack_blocked(msg.chat_id, sticker.set_name):
             return "blocked sticker pack"
-        if s["nsfw"] and await pack_is_adult(context.bot, sticker.set_name):
+        if scan and await pack_is_adult(context.bot, sticker.set_name):
             return "adult sticker pack"
-    if not s["nsfw"]:
+    if not scan:
         return None
     score = await is_nsfw(msg)
     if not score:
@@ -1535,6 +1539,23 @@ async def cmd_rules(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply(msg, f"<b>{html.escape(msg.chat.title or 'Chat')} · Rules</b>\n\n{html.escape(rules)}")
 
 
+async def auto_review(target, context, uid: int) -> bool:
+    """Check a reported message with the filters (and always scan its media).
+
+    True when the bot dealt with it itself. Members with an exemption are left to the admins.
+    """
+    chat_id = target.chat_id
+    s = settings(chat_id)
+    if not is_authed(chat_id, uid, "edit") and await run_automod(target, context, s, uid):
+        return True
+    if is_media(target) and not is_authed(chat_id, uid, "media"):
+        reason = await media_verdict(target, s, context, force=True)
+        if reason:
+            await explicit_strike(target, context, s, uid, f"reported · {reason}")
+            return True
+    return False
+
+
 @group_only
 async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
@@ -1544,6 +1565,13 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = target.sender_chat.id if target.sender_chat else target.from_user.id
     if target.sender_chat or await is_admin(context, msg.chat_id, uid):
         return await reply(msg, "That message is from an admin, so there's nothing to flag.")
+    if await auto_review(target, context, uid):
+        await delete(context.bot, msg.chat_id, msg.message_id)
+        return await notify(
+            context.bot,
+            msg.chat_id,
+            f"✅ Thanks, {mention_of(msg)} — I checked that message and took action.",
+        )
     try:
         admins = await context.bot.get_chat_administrators(msg.chat_id)
     except TelegramError:
@@ -1568,7 +1596,7 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await target.reply_text(
         f"🚩 <b>Flagged for review</b>{ping}\n"
         f"Reported by {mention_of(msg)} · Author: {mention_of(target)}\n"
-        "<i>Admins: choose an action below.</i>",
+        "<i>My automatic check found nothing clear-cut. Admins: choose an action below.</i>",
         parse_mode=ParseMode.HTML,
         reply_markup=markup,
     )
@@ -2070,7 +2098,7 @@ HELP_SECTIONS = {
         "/setrules <code>&lt;text&gt;</code> — publish chat rules\n\n"
         "<b>Open to everyone</b>\n"
         "/rules — read the rules\n"
-        "/report — flag the replied message for admins\n"
+        "/report — I check the replied message myself and act on scams, DM baiting or porn; anything else goes to the admins\n"
         "/warns — check a warning record\n"
         "/id — show chat and user IDs",
     ),

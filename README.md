@@ -11,7 +11,7 @@ Telegram groups ke liye automated protection aur moderation bot.
 - **Blocklist** — chune hue words/phrases wale messages, captions, file names aur forward sources hatao
 - **Moderation** — ban, kick, mute, warn (limit par automatic penalty), delete-with-action variants
 - **Cleanup** — purge, per-user purge, join/leave notices aur bot ke apne notices auto-hide
-- **Reports** — member `/report` kare to admins ko action buttons milte hain
+- **Reports** — member `/report` kare to bot khud message check karta hai (scam, promotion, DM bait, porn photo/sticker) aur turant action leta hai; kuch clear na mile to admins ko action buttons milte hain
 - **Saaf chat** — bot ke apne messages 1 minute baad khud hat jaate hain
 - **Control panel** — `/settings` se sab kuch inline buttons se
 - **"/" menu** — admins ko poori command list, members ko chhoti list
