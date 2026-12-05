@@ -1592,9 +1592,29 @@ FILTER_OUTCOME = {
 }
 
 
+def filter_card(chat_id: int, cat: str):
+    """A filter's current action, with buttons to pick how offenders are punished."""
+    label = automod.CATEGORIES[cat][0]
+    current = settings(chat_id)[FILTER_COLUMNS[cat]]
+    note = "Switched off. Other filters are unchanged." if current == "off" else FILTER_OUTCOME[current]
+    text = (
+        f"<b>{html.escape(label)}: {ACTION_LABEL[current]}</b>\n{note}\n\n"
+        "<i>Choose what happens to people who break this rule:</i>"
+    )
+
+    def b(action, title):
+        mark = "● " if current == action else ""
+        return Btn(f"{mark}{title}", callback_data=f"f:{cat}:{action}")
+
+    markup = InlineKeyboardMarkup([
+        [b("delete", "🗑 Delete"), b("mute", "🔇 Mute"), b("ban", "🚫 Ban")],
+        [b("warn", "⚠️ Warn"), b("off", "⚪️ Off")],
+    ])
+    return text, markup
+
+
 def _filter_command(cat: str):
-    name = FILTER_COMMANDS[cat]
-    label, default = automod.CATEGORIES[cat]
+    default = automod.CATEGORIES[cat][1]
 
     @admin_only
     async def handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1604,15 +1624,8 @@ def _filter_command(cat: str):
             arg = default if default != "off" else "delete"
         if arg in automod.ACTIONS:
             set_setting(msg.chat_id, FILTER_COLUMNS[cat], arg)
-            note = "Switched off. Other filters are unchanged." if arg == "off" else FILTER_OUTCOME[arg]
-            return await reply(msg, f"<b>{html.escape(label)}: {ACTION_LABEL[arg]}</b>\n{note}")
-        current = settings(msg.chat_id)[FILTER_COLUMNS[cat]]
-        await reply(
-            msg,
-            f"<b>{html.escape(label)}</b> is set to <b>{ACTION_LABEL[current]}</b>.\n\n"
-            f"<code>/{name} on</code> · <code>/{name} off</code>\n"
-            f"Or choose: <code>/{name} delete</code>, <code>warn</code>, <code>mute</code>, <code>ban</code>",
-        )
+        text, markup = filter_card(msg.chat_id, cat)
+        await reply(msg, text, markup, ttl=long_ttl(msg.chat_id))
 
     return handler
 
@@ -2122,6 +2135,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text, markup = panel_view(chat.id, panel, chat.title)
         await _safe_edit(q, text, markup)
         return await q.answer("Switched on" if new else "Switched off")
+
+    if kind == "f" and parts[1] in FILTER_COLUMNS and parts[2] in automod.ACTIONS:
+        set_setting(chat.id, FILTER_COLUMNS[parts[1]], parts[2])  # punishment buttons
+        text, markup = filter_card(chat.id, parts[1])
+        await _safe_edit(q, text, markup)
+        return await q.answer(f"{category_label(parts[1])}: {ACTION_LABEL[parts[2]]}")
 
     if kind == "c" and parts[1] in FILTER_COLUMNS:  # cycle a filter's action
         col = FILTER_COLUMNS[parts[1]]

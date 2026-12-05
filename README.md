@@ -62,7 +62,8 @@ Normal gaali (bc, chutiya, lode, wtf) par bot kuch nahi karta.
 | `/gaali on` / `off` | Hindi maa-behen gaali |
 | `/antiflood on` / `off` | Flood control |
 
-`on`/`off` ki jagah action bhi likh sakte ho: `/sexual ban`, `/badwords warn`, `/promo mute`.
+Har command ke jawab ke neeche buttons aate hain — **🗑 Delete · 🔇 Mute · 🚫 Ban · ⚠️ Warn · ⚪️ Off** — tap karke chuno ki us rule todne wale ko kya saza mile (abhi wala ● se dikhta hai).
+Ya seedha likho: `/sexual ban`, `/badwords warn`, `/promo mute`.
 Ya `/automod` panel mein button daba ke: off → delete → warn → mute (24h) → ban.
 
 - Command ke saath kuch na likho (jaise `/promo`) to current setting dikhti hai.
