@@ -1,0 +1,96 @@
+"""Quick checks for the auto-moderation rules: python test_automod.py"""
+import automod
+
+# (text, expected category or None, expected strength or None)
+CASES = [
+    # incest
+    ("meri sagi behen ko choda maine", "incest", automod.STRONG),
+    ("maine apni didi ki chudai ki", "incest", automod.STRONG),
+    ("koi incest chat krega", "incest", automod.STRONG),
+    ("step sis roleplay anyone", "incest", automod.STRONG),
+    ("mom son story bhejo", "incest", automod.STRONG),
+    ("family fun group join", "incest", automod.STRONG),
+    ("1nc3st lovers", "incest", automod.STRONG),
+    ("didi khana bana rahi hai", None, None),
+    ("meri mummy ne daanta aaj", None, None),
+    ("bhai behen ka pyaar sabse alag", None, None),
+    # cuckold
+    ("cuckson here dm", "cuckold", automod.STRONG),
+    ("c u c k o l d husband", "cuckold", automod.STRONG),
+    ("single bull here for couples", "cuckold", automod.STRONG),
+    ("wife sharing interested dm", "cuckold", automod.STRONG),
+    ("meri wife ko koi chodega", "cuckold", automod.STRONG),
+    ("hotwife lovers", "cuckold", automod.STRONG),
+    # DM baiting
+    ("girls dm me", "dmbait", automod.STRONG),
+    ("koi ladki ho to dm karo", "dmbait", automod.STRONG),
+    ("dm for fun girls only", "dmbait", automod.STRONG),
+    ("ladkiyan inbox aao", "dmbait", automod.STRONG),
+    ("Girls dm mat kro kisi ko", None, None),
+    ("dm mt kiya kr ladkiyo ko", None, None),
+    ("only girls se bt krni h unko", None, None),
+    ("fir mere dm me ek link ayega", None, None),
+    # promotion
+    ("sab log mera group join karo", "promo", automod.STRONG),
+    ("join my new group guys", "promo", automod.STRONG),
+    ("bio me link hai check karo", "promo", automod.STRONG),
+    ("group ki link chahiye to dm karo", "promo", automod.STRONG),
+    ("part time job karega koi dm", "promo", automod.STRONG),
+    ("usdt earning daily profit", "promo", automod.STRONG),
+    ("girls add karo fun karenge", "promo", automod.STRONG),
+    ("VC me aajao sab", None, None),
+    ("Kisi ke pass gc he toh add karo", None, None),
+    ("mafia join karo sab", None, None),
+    ("rap video ka link do", None, None),
+    # abuse / swearing
+    ("teri maa ki chut", "abuse", automod.STRONG),
+    ("madarchod", "abuse", automod.STRONG),
+    ("Apni maa ki chut se vibrator hta lio", "abuse", automod.STRONG),
+    ("bc kya kar raha hai", "gaali", automod.WEAK),
+    ("bohot grand party thi, bakchodi mat kar", None, None),
+    # commands are never classified
+    ("/ban spam", None, None),
+]
+
+LINKS = [
+    ("join t.me/+AbCdEf123", 1),
+    ("t.me/SomeChannel aao", 1),
+    ("chat.whatsapp.com/Abc123 join", 1),
+    ("t.me/addstickers/cats", 0),
+    ("t.me/MyGroup", 0),  # own chat
+    ("https://example.com", 0),
+]
+
+
+def main():
+    bad = 0
+    for text, cat, strength in CASES:
+        hits = [h for h in automod.classify(text) if cat is None or h.category == cat]
+        if cat is None:
+            # Innocent text: nothing strong in a punishing category, and no weak hits outside gaali.
+            wrong = [h for h in hits if h.category != "gaali"]
+            ok = not wrong
+            got = wrong
+        else:
+            ok = bool(hits) and hits[0].strength == strength
+            got = hits
+        if not ok:
+            bad += 1
+            print(f"FAIL {text!r}: expected {cat}/{strength}, got {got}")
+    for text, n in LINKS:
+        got = automod.invite_links(text, "mygroup")
+        if len(got) != n:
+            bad += 1
+            print(f"FAIL link {text!r}: expected {n}, got {got}")
+    for name, expect in [("HotGirlsNSFW", True), ("desi_bhabhi_pack", True), ("Cute Cats", False),
+                         ("Essex FC", False), ("sex stickers", True), ("Sexy Boy Memes", False)]:
+        if automod.nsfw_pack_name(name) != expect:
+            bad += 1
+            print(f"FAIL pack {name!r}")
+    total = len(CASES) + len(LINKS) + 6
+    print(f"{total - bad}/{total} passed")
+    raise SystemExit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

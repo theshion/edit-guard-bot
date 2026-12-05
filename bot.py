@@ -7,6 +7,7 @@ import re
 import sqlite3
 import tempfile
 import time
+from collections import deque
 
 from telegram import (
     BotCommand,
@@ -30,6 +31,8 @@ from telegram.ext import (
     filters,
 )
 
+import automod
+
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("editguard")
@@ -38,13 +41,20 @@ DB_PATH = os.environ.get("DB_PATH", "bot.db")
 NSFW_THRESHOLD = float(os.environ.get("NSFW_THRESHOLD", "0.5"))
 MAX_DELAY = 48 * 3600
 LOG_RETENTION = 48 * 3600  # how long message IDs are remembered for /purgeuser
-NSFW_CLASSES = {
-    "FEMALE_BREAST_EXPOSED",
-    "FEMALE_GENITALIA_EXPOSED",
-    "MALE_GENITALIA_EXPOSED",
-    "ANUS_EXPOSED",
-    "BUTTOCKS_EXPOSED",
+# Minimum detector confidence per body-part class. Breasts and buttocks need more
+# certainty than genitals because shirtless men and swimwear are often misread.
+NSFW_MIN = {
+    "FEMALE_GENITALIA_EXPOSED": NSFW_THRESHOLD,
+    "MALE_GENITALIA_EXPOSED": NSFW_THRESHOLD,
+    "ANUS_EXPOSED": NSFW_THRESHOLD,
+    "FEMALE_BREAST_EXPOSED": max(NSFW_THRESHOLD, 0.6),
+    "BUTTOCKS_EXPOSED": max(NSFW_THRESHOLD, 0.65),
 }
+MALE_CONTEXT_MIN = 0.85  # when the picture is clearly of a man, a "breast" must be near-certain
+PACK_LEARN_SCORE = 0.7  # a sticker this explicit gets its whole pack blocked
+STRIKE_WINDOW = 24 * 3600
+AUTO_MUTE = 24 * 3600
+FLOOD_MUTE = 30 * 60
 DEFAULT_NOTICE_TTL = 60  # my own messages disappear after a minute unless a chat changes it
 DEFAULT_WELCOME = "Hey {name}, welcome to {group}. Glad you're here!"
 
@@ -71,6 +81,13 @@ db.executescript(
         chat_id INTEGER, message_id INTEGER, user_id INTEGER, ts REAL,
         PRIMARY KEY(chat_id, message_id));
     CREATE INDEX IF NOT EXISTS msglog_user ON msglog(chat_id, user_id);
+    CREATE TABLE IF NOT EXISTS filter_log(
+        chat_id INTEGER, user_id INTEGER, name TEXT, category TEXT, rule TEXT,
+        action TEXT, snippet TEXT, ts REAL);
+    CREATE INDEX IF NOT EXISTS filter_log_chat ON filter_log(chat_id, ts);
+    CREATE TABLE IF NOT EXISTS strikes(chat_id INTEGER, user_id INTEGER, ts REAL);
+    CREATE TABLE IF NOT EXISTS bad_packs(
+        chat_id INTEGER, pack TEXT, source TEXT, ts REAL, PRIMARY KEY(chat_id, pack));
     """
 )
 # Per-group settings. New columns are added automatically to existing databases.
@@ -95,7 +112,14 @@ CHAT_COLUMNS = {
     "rules": "TEXT",
     "clean_service": "INTEGER DEFAULT 0",
     "notice_ttl": "INTEGER DEFAULT 0",
+    "automod": "INTEGER DEFAULT 1",
+    "antiflood": "INTEGER DEFAULT 1",
+    "nsfw_strikes": "INTEGER DEFAULT 3",
 }
+# One action column per auto-moderation category: f_promo, f_dmbait, ...
+FILTER_COLUMNS = {cat: f"f_{cat}" for cat in automod.CATEGORIES}
+for _cat, (_label, _default) in automod.CATEGORIES.items():
+    CHAT_COLUMNS[FILTER_COLUMNS[_cat]] = f"TEXT DEFAULT '{_default}'"
 _existing = {r["name"] for r in db.execute("PRAGMA table_info(chats)")}
 for _col, _decl in CHAT_COLUMNS.items():
     if _col not in _existing:
@@ -283,15 +307,33 @@ BLOCK_NOTICE = "⛔ {} — your message matched this chat's blocklist and was re
 _detector = None
 
 
-def _nsfw_sync(path: str) -> bool:
+def nsfw_score(detections) -> float:
+    """Confidence that an image is explicit (0 = clean), from NudeNet detections."""
+    classes = {d["class"] for d in detections}
+    # A man's bare chest is sometimes labelled as a female breast. If the image shows a
+    # male face or male chest and nothing female, only accept a near-certain detection.
+    male_context = bool(classes & {"MALE_BREAST_EXPOSED", "FACE_MALE"}) and not (
+        classes & {"FACE_FEMALE", "FEMALE_GENITALIA_EXPOSED", "FEMALE_BREAST_COVERED"}
+    )
+    best = 0.0
+    for d in detections:
+        need = NSFW_MIN.get(d["class"])
+        if need is None:
+            continue
+        if male_context and d["class"] in ("FEMALE_BREAST_EXPOSED", "BUTTOCKS_EXPOSED"):
+            need = max(need, MALE_CONTEXT_MIN)
+        if d["score"] >= need:
+            best = max(best, d["score"])
+    return best
+
+
+def _nsfw_sync(path: str) -> float:
     global _detector
     if _detector is None:
         from nudenet import NudeDetector
 
         _detector = NudeDetector()
-    return any(
-        d["class"] in NSFW_CLASSES and d["score"] >= NSFW_THRESHOLD for d in _detector.detect(path)
-    )
+    return nsfw_score(_detector.detect(path))
 
 
 def _scannable(msg):
@@ -308,10 +350,11 @@ def _scannable(msg):
     return getattr(media, "thumbnail", None)
 
 
-async def is_nsfw(msg) -> bool:
+async def is_nsfw(msg) -> float:
+    """Scan the message's media -> explicit-content confidence (0 = clean)."""
     target = _scannable(msg)
     if target is None:
-        return False
+        return 0.0
     path = None
     try:
         fd, path = tempfile.mkstemp(suffix=".img")
@@ -320,7 +363,7 @@ async def is_nsfw(msg) -> bool:
         return await asyncio.to_thread(_nsfw_sync, path)
     except Exception as e:  # never let a scan failure break the bot
         log.warning("nsfw scan failed: %s", e)
-        return False
+        return 0.0
     finally:
         if path and os.path.exists(path):
             os.remove(path)
@@ -383,6 +426,246 @@ async def enforce_content(msg, s, context, terms) -> bool:
     return True
 
 
+# ---------------------------------------------------------- auto-moderation
+ACTION_ICON = {"delete": "🗑", "warn": "⚠️", "mute": "🔇", "ban": "🚫"}
+ACTION_LABEL = {"off": "Off", "delete": "Delete", "warn": "Warn", "mute": "Mute 24h", "ban": "Ban"}
+EXTRA_LABELS = {"flood": "Flooding", "nsfw": "Explicit media"}
+
+
+def category_label(category: str) -> str:
+    if category in automod.CATEGORIES:
+        return automod.CATEGORIES[category][0]
+    return EXTRA_LABELS.get(category, category)
+
+
+def filter_actions(s) -> dict:
+    return {cat: s[col] for cat, col in FILTER_COLUMNS.items()}
+
+
+def message_text(msg) -> str:
+    """Text the filters read: message, caption, file names and hidden link targets."""
+    parts = [msg.text, msg.caption]
+    for media in (msg.document, msg.video, msg.audio, msg.animation):
+        parts.append(getattr(media, "file_name", None))
+    entities = list(msg.entities or ()) + list(msg.caption_entities or ())
+    parts += [e.url for e in entities if getattr(e, "url", None)]
+    return "\n".join(p for p in parts if p)
+
+
+def log_filter(chat_id, uid, name, category, rule, action, text="") -> None:
+    db.execute(
+        "INSERT INTO filter_log VALUES(?,?,?,?,?,?,?,?)",
+        (chat_id, uid, name, category, rule, action, (text or "")[:160], time.time()),
+    )
+
+
+_chat_kinds: dict = {}  # username -> (kind, chat id, expires)
+
+
+async def chat_kind(bot, username: str):
+    """What a public @username is -> ('chat' | 'bot' | 'user', id). Cached for 6 hours."""
+    hit = _chat_kinds.get(username)
+    if hit and hit[2] > time.time():
+        return hit[0], hit[1]
+    try:
+        chat = await bot.get_chat("@" + username)
+        if chat.type == "private":
+            kind = "bot" if username.endswith("bot") else "user"
+        else:
+            kind = "chat"
+        result = (kind, chat.id)
+    except TelegramError:  # private users can't be looked up; treat as a person
+        result = ("user", 0)
+    if len(_chat_kinds) > 5000:
+        _chat_kinds.clear()
+    _chat_kinds[username] = (*result, time.time() + 6 * 3600)
+    return result
+
+
+async def promo_signals(msg, context, text: str) -> list:
+    """Promotion the text rules can't see: invite links and @mentions of other chats."""
+    own = (msg.chat.username or "").lower()
+    names = []
+    for _, name in automod.invite_links(text, own):
+        if name is None:
+            return [automod.Hit("promo", automod.STRONG, "invite link")]
+        names.append(name)
+    me = (context.bot.username or "").lower()
+    names += [m for m in automod.mentions(text) if m not in (own, me)]
+    for name in list(dict.fromkeys(names))[:3]:
+        kind, cid = await chat_kind(context.bot, name)
+        if kind == "chat" and cid != msg.chat_id:
+            return [automod.Hit("promo", automod.STRONG, "links another chat")]
+    u = msg.from_user
+    if u and automod.invite_links(u.full_name or ""):
+        return [automod.Hit("promo", automod.STRONG, "invite link in name")]
+    return []
+
+
+async def punish(msg, context, uid: int, action: str, category: str, rule: str,
+                 text: str = "", mute_for: int = AUTO_MUTE, extra_ids=()) -> bool:
+    """Remove the message and apply the penalty. Returns False if nothing could be done."""
+    bot, chat_id = context.bot, msg.chat_id
+    removed = await delete(bot, chat_id, msg.message_id)
+    if extra_ids:
+        try:
+            await bulk_delete(bot, chat_id, [i for i in extra_ids if i != msg.message_id])
+        except TelegramError:
+            pass
+    if msg.sender_chat:  # a channel can't be warned or muted - removing the post is all we can do
+        action = "delete"
+    if not removed and action == "delete":
+        return False
+    label = category_label(category)
+    outcome, markup = "Message removed.", None
+    try:
+        if action == "warn":
+            count, limit, penalty = await apply_warn(bot, chat_id, uid, f"Auto: {label}")
+            if penalty:
+                outcome = f"Warning {count} of {limit} — user has been {WARN_ACTIONS[penalty]}."
+                undo = {"ban": ("Lift ban", "unban"), "mute": ("Unmute", "unmute")}.get(penalty)
+                markup = undo_button(*undo, uid) if undo else None
+            else:
+                outcome = f"Message removed · warning {count} of {limit}."
+                markup = undo_button("Withdraw warning", "unwarn", uid)
+        elif action == "mute":
+            await do_mute(bot, chat_id, uid, mute_for)
+            outcome = f"Message removed · muted for {fmt_duration(mute_for)}."
+            markup = undo_button("Unmute", "unmute", uid)
+        elif action == "ban":
+            await bot.ban_chat_member(chat_id, uid)
+            outcome = "Message removed · banned."
+            markup = undo_button("Lift ban", "unban", uid)
+    except TelegramError as e:
+        log.warning("auto-%s failed in %s: %s", action, chat_id, e)
+        outcome += " <i>(Penalty not applied — check my admin rights.)</i>"
+    name = msg.from_user.first_name if msg.from_user and not msg.sender_chat else msg.sender_chat.title
+    log_filter(chat_id, uid, name, category, rule, action, text)
+    await notify(
+        bot,
+        chat_id,
+        f"{ACTION_ICON[action]} <b>{html.escape(label)}</b> · {mention_of(msg)}\n"
+        f"{outcome}\n<i>Matched: {html.escape(rule)}</i>",
+        markup,
+        ttl=long_ttl(chat_id) if markup else None,
+    )
+    return True
+
+
+async def run_automod(msg, context, s, uid: int) -> bool:
+    """Classify the message and act on it. True when the message was handled."""
+    text = message_text(msg)
+    hits = automod.classify(text)
+    actions = filter_actions(s)
+    action, hit = automod.resolve(hits, actions)
+    if action != "ban" and actions["promo"] != "off":
+        hits += await promo_signals(msg, context, text)
+        action, hit = automod.resolve(hits, actions)
+    if not action:
+        return False
+    return await punish(msg, context, uid, action, hit.category, hit.rule, text)
+
+
+_activity: dict = {}  # (chat, user) -> deque of (time, message id, kind, normalised text)
+
+
+def flood_check(msg, uid: int):
+    """-> (message ids, reason) when the sender is flooding, else None."""
+    now = time.time()
+    if len(_activity) > 20000:
+        _activity.clear()
+    dq = _activity.setdefault((msg.chat_id, uid), deque())
+    kind = "sticker" if msg.sticker else "media" if is_media(msg) else "text"
+    key = automod.normalize(msg.text or msg.caption or "")
+    dq.append((now, msg.message_id, kind, key))
+    while dq and now - dq[0][0] > 600:
+        dq.popleft()
+    if msg.sticker:
+        recent = [mid for t, mid, k, _ in dq if k == "sticker" and now - t <= 20]
+        if len(recent) >= 5:
+            return recent, "sticker flood"
+    burst = [mid for t, mid, *_ in dq if now - t <= 10]
+    if len(burst) >= 8:
+        return burst, "message burst"
+    if len(key) >= 8:
+        same = [mid for _, mid, _, k in dq if k == key]
+        if len(same) >= 3:
+            return same, "repeated message"
+    return None
+
+
+# ------------------------------------------------- explicit media & sticker packs
+_pack_names: dict = {}  # set name -> adult-looking name?
+
+
+async def pack_is_adult(bot, set_name: str) -> bool:
+    if set_name not in _pack_names:
+        try:
+            title = (await bot.get_sticker_set(set_name)).title
+        except TelegramError:
+            title = ""
+        if len(_pack_names) > 5000:
+            _pack_names.clear()
+        _pack_names[set_name] = automod.nsfw_pack_name(set_name, title)
+    return _pack_names[set_name]
+
+
+def pack_blocked(chat_id: int, set_name: str) -> bool:
+    return db.execute(
+        "SELECT 1 FROM bad_packs WHERE chat_id=? AND pack=?", (chat_id, set_name.lower())
+    ).fetchone() is not None
+
+
+async def media_verdict(msg, s, context):
+    """-> reason string when the media must go, else None."""
+    sticker = msg.sticker
+    if sticker and sticker.set_name:
+        if pack_blocked(msg.chat_id, sticker.set_name):
+            return "blocked sticker pack"
+        if s["nsfw"] and await pack_is_adult(context.bot, sticker.set_name):
+            return "adult sticker pack"
+    if not s["nsfw"]:
+        return None
+    score = await is_nsfw(msg)
+    if not score:
+        return None
+    if sticker and sticker.set_name and score >= PACK_LEARN_SCORE:
+        db.execute(
+            "INSERT OR IGNORE INTO bad_packs VALUES(?,?,?,?)",
+            (msg.chat_id, sticker.set_name.lower(), "auto", time.time()),
+        )
+    return "explicit sticker" if sticker else "explicit media"
+
+
+async def explicit_strike(msg, context, s, uid: int, reason: str, admin: bool = False) -> None:
+    """Remove explicit media; repeat offenders are banned after the chat's strike limit."""
+    bot, chat_id = context.bot, msg.chat_id
+    limit = s["nsfw_strikes"]
+    if msg.sender_chat or not limit or admin:
+        if await delete(bot, chat_id, msg.message_id):
+            await notify(bot, chat_id, NSFW_NOTICE.format(mention_of(msg)))
+        log_filter(chat_id, uid, "", "nsfw", reason, "delete")
+        return
+    now = time.time()
+    db.execute("INSERT INTO strikes VALUES(?,?,?)", (chat_id, uid, now))
+    count = db.execute(
+        "SELECT COUNT(*) FROM strikes WHERE chat_id=? AND user_id=? AND ts>?",
+        (chat_id, uid, now - STRIKE_WINDOW),
+    ).fetchone()[0]
+    if count >= limit:
+        db.execute("DELETE FROM strikes WHERE chat_id=? AND user_id=?", (chat_id, uid))
+        await punish(msg, context, uid, "ban", "nsfw", f"{reason} · strike {count} of {limit}")
+        return
+    if await delete(bot, chat_id, msg.message_id):
+        await notify(
+            bot,
+            chat_id,
+            NSFW_NOTICE.format(mention_of(msg))
+            + f"\n<i>Strike {count} of {limit} — reaching {limit} within 24h means a ban.</i>",
+        )
+    log_filter(chat_id, uid, msg.from_user.first_name, "nsfw", reason, "delete")
+
+
 # --------------------------------------------------------- message handlers
 async def track(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Remember usernames (for @username lookups) and recent message IDs (for /purgeuser)."""
@@ -419,6 +702,9 @@ async def on_edit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     s = settings(msg.chat_id)
     uid, admin = await sender_info(msg, context)
     trusted = is_authed(msg.chat_id, uid, "edit")
+    # Scam text edited into an old message is punished like a new message would be.
+    if s["automod"] and not admin and not trusted and await run_automod(msg, context, s, uid):
+        return
     if s["edit_on"] and not trusted and not (admin and s["edit_scope"] == "user"):
         mention = mention_of(msg)
         if s["edit_delay"] > 0:
@@ -447,7 +733,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     media = is_media(msg)
     terms = blocked_terms(chat_id)
     locks_on = any(s[column] for column, *_ in LOCKS.values())
-    if not (locks_on or terms or (media and (s["nsfw"] or s["media_delay"]))):
+    if not (locks_on or terms or s["automod"] or s["antiflood"] or media):
         return
 
     if s["lock_channels"] and msg.sender_chat and msg.sender_chat.id != chat_id:
@@ -455,18 +741,31 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await notify(bot, chat_id, LOCK_NOTICE.format(mention_of(msg), LOCKS["channels"][2]))
         return
 
+    if msg.from_user and msg.from_user.is_bot and not msg.sender_chat:
+        return
     uid, admin = await sender_info(msg, context)
-    # Locks and the blocklist apply to regular members; trusted users are skipped.
+    # Filters, flood control, locks and the blocklist apply to regular members only.
     if not admin and not is_authed(chat_id, uid, "edit"):
+        if s["automod"] and await run_automod(msg, context, s, uid):
+            return
+        if s["antiflood"] and not msg.sender_chat:
+            flood = flood_check(msg, uid)
+            if flood:
+                ids, reason = flood
+                _activity.pop((chat_id, uid), None)
+                await punish(msg, context, uid, "mute", "flood", reason,
+                             mute_for=FLOOD_MUTE, extra_ids=ids)
+                return
         if await enforce_content(msg, s, context, terms):
             return
 
     if not media or is_authed(chat_id, uid, "media"):
         return
-    if s["nsfw"] and not (admin and s["nsfw_scope"] == "user") and await is_nsfw(msg):
-        if await delete(bot, chat_id, msg.message_id):
-            await notify(bot, chat_id, NSFW_NOTICE.format(mention_of(msg)))
-        return
+    if not (admin and s["nsfw_scope"] == "user"):
+        reason = await media_verdict(msg, s, context)
+        if reason:
+            await explicit_strike(msg, context, s, uid, reason, admin)
+            return
     if s["media_delay"] and not (admin and s["media_scope"] == "user"):
         schedule(chat_id, msg.message_id, s["media_delay"], "media")
 
@@ -527,6 +826,8 @@ async def sweep(context: ContextTypes.DEFAULT_TYPE):
     if now - _last_prune > 3600:
         _last_prune = now
         db.execute("DELETE FROM msglog WHERE ts<?", (now - LOG_RETENTION,))
+        db.execute("DELETE FROM strikes WHERE ts<?", (now - STRIKE_WINDOW,))
+        db.execute("DELETE FROM filter_log WHERE ts<?", (now - 7 * 86400,))
 
 
 # --------------------------------------------------------- command plumbing
@@ -1254,6 +1555,138 @@ async def cmd_whois(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+# ------------------------------------------------------ auto-moderation commands
+@admin_only
+async def cmd_automod(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    arg = context.args[0].lower() if context.args else ""
+    if arg in ("on", "off"):
+        set_setting(msg.chat_id, "automod", int(arg == "on"))
+    text, markup = panel_view(msg.chat_id, "auto", msg.chat.title)
+    await reply(msg, text, markup, ttl=long_ttl(msg.chat_id))
+
+
+@admin_only
+async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Dry run: how would the filters treat this text?"""
+    msg = update.effective_message
+    parts = (msg.text or "").split(None, 1)
+    r = msg.reply_to_message
+    text = parts[1] if len(parts) > 1 else (message_text(r) if r else "")
+    if not text:
+        return await reply(
+            msg,
+            "<b>How to use /check</b>\n"
+            "<code>/check any message text</code>, or reply to a message with /check.\n"
+            "Nothing is deleted — I only show what the filters would do.",
+        )
+    s = settings(msg.chat_id)
+    hits = automod.classify(text)
+    hits += [automod.Hit("promo", automod.STRONG, "invite link")
+             for _, name in automod.invite_links(text, msg.chat.username) if name is None][:1]
+    actions = filter_actions(s)
+    action, hit = automod.resolve(hits, actions)
+    lines = ["<b>Filter check</b>"]
+    for h in hits:
+        strength = "strong" if h.strength == automod.STRONG else "borderline"
+        lines.append(
+            f"  • {html.escape(category_label(h.category))} — {html.escape(h.rule)} "
+            f"<i>({strength}; set to {ACTION_LABEL[actions[h.category]].lower()})</i>"
+        )
+    if not hits:
+        lines.append("  No filter matched.")
+    verdict = ACTION_LABEL[action] if action else "No action"
+    if not s["automod"]:
+        verdict += " — but auto-moderation is switched off"
+    lines.append(f"\nResult: <b>{verdict}</b>")
+    await reply(msg, "\n".join(lines))
+
+
+@admin_only
+async def cmd_filterlog(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    rows = db.execute(
+        "SELECT * FROM filter_log WHERE chat_id=? ORDER BY ts DESC LIMIT 15", (msg.chat_id,)
+    ).fetchall()
+    if not rows:
+        return await reply(msg, "No automatic actions in the last 7 days.")
+    lines = ["<b>Recent automatic actions</b>"]
+    for r in rows:
+        ago = fmt_duration(max(60, int(time.time() - r["ts"])) // 60 * 60)
+        snippet = html.escape((r["snippet"] or "").replace("\n", " ")[:60])
+        lines.append(
+            f"\n{ACTION_ICON.get(r['action'], '•')} {link(r['user_id'], r['name'] or str(r['user_id']))} · "
+            f"{html.escape(category_label(r['category']))} · {r['action']} · {ago} ago"
+            + (f"\n   <i>{snippet}</i>" if snippet else "")
+        )
+    await reply(msg, "\n".join(lines), ttl=long_ttl(msg.chat_id))
+
+
+def _pack_arg(msg, args):
+    r = msg.reply_to_message
+    if r and r.sticker and r.sticker.set_name:
+        return r.sticker.set_name
+    if args:
+        name = args[0].rsplit("/", 1)[-1]  # accepts t.me/addstickers/<name>
+        return name if re.fullmatch(r"\w{1,64}", name) else None
+    return None
+
+
+@admin_only
+async def cmd_blockpack(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    name = _pack_arg(msg, context.args)
+    if not name:
+        return await reply(
+            msg, "Reply to a sticker with <code>/blockpack</code> to block its whole pack."
+        )
+    db.execute(
+        "INSERT OR REPLACE INTO bad_packs VALUES(?,?,?,?)",
+        (msg.chat_id, name.lower(), "admin", time.time()),
+    )
+    if msg.reply_to_message:
+        await delete(context.bot, msg.chat_id, msg.reply_to_message.message_id)
+    await reply(
+        msg,
+        f"<b>Sticker pack blocked.</b>\n<code>{html.escape(name)}</code> — any sticker from it "
+        "will be removed and count as an explicit-media strike.",
+    )
+
+
+@admin_only
+async def cmd_unblockpack(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    name = _pack_arg(msg, context.args)
+    if not name:
+        return await reply(msg, "Reply to a sticker or give the pack name, e.g. <code>/unblockpack CuteCats</code>.")
+    gone = db.execute(
+        "DELETE FROM bad_packs WHERE chat_id=? AND pack=?", (msg.chat_id, name.lower())
+    ).rowcount
+    _pack_names[name] = False  # an admin vouched for it
+    await reply(
+        msg,
+        f"<b>Sticker pack allowed.</b>\n<code>{html.escape(name)}</code> can be used again."
+        if gone
+        else f"<code>{html.escape(name)}</code> wasn't blocked, but I'll no longer judge it by its name.",
+    )
+
+
+@admin_only
+async def cmd_packs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    rows = db.execute(
+        "SELECT pack, source FROM bad_packs WHERE chat_id=? ORDER BY ts DESC LIMIT 50", (msg.chat_id,)
+    ).fetchall()
+    if not rows:
+        return await reply(msg, "No sticker packs are blocked. Reply to a sticker with /blockpack.")
+    body = "\n".join(
+        f'  • <a href="https://t.me/addstickers/{html.escape(r["pack"])}">{html.escape(r["pack"])}</a>'
+        f" <i>({'auto-detected' if r['source'] == 'auto' else 'by an admin'})</i>"
+        for r in rows
+    )
+    await reply(msg, f"<b>Blocked sticker packs · {len(rows)}</b>\n{body}\n\nUnblock with /unblockpack.")
+
+
 # ----------------------------------------------------------- settings panel
 SCOPES = (("user", "Members"), ("all", "Everyone"))
 CHOICES = {
@@ -1265,8 +1698,11 @@ CHOICES = {
     "edit_scope": SCOPES,
     "nsfw_scope": SCOPES,
     "media_scope": SCOPES,
+    "nsfw_strikes": ((0, "Off"), (2, "2"), (3, "3"), (5, "5")),
 }
-TOGGLES = {"edit_on", "nsfw", "welcome_on", "clean_service"} | {col for col, *_ in LOCKS.values()}
+TOGGLES = {"edit_on", "nsfw", "welcome_on", "clean_service", "automod", "antiflood"} | {
+    col for col, *_ in LOCKS.values()
+}
 SCOPE_LABEL = dict(SCOPES)
 
 
@@ -1334,10 +1770,16 @@ def panel_view(chat_id: int, panel: str, title: str = ""):
             "<b>Explicit-media filter</b>\n"
             "Every sticker, photo, video and GIF is scanned on arrival; explicit material "
             "is removed automatically. Text isn't scanned.\n\n"
+            "Stickers from packs with adult names, and every pack caught sending explicit "
+            "stickers, are blocked outright (/packs).\n\n"
+            "<b>Strikes:</b> each removal counts as a strike; reaching the limit within 24 hours "
+            "means an automatic ban.\n"
             "Skip scanning for someone: <code>/allowmedia</code>"
         )
         rows = [
             [_tbtn(panel, "nsfw", "Explicit-media filter", s)],
+            _label("Ban after strikes"),
+            *_choices(panel, "nsfw_strikes", s, per_row=4),
             _label("Enforce on"),
             *_choices(panel, "nsfw_scope", s),
             BACK,
@@ -1358,6 +1800,22 @@ def panel_view(chat_id: int, panel: str, title: str = ""):
             [Btn("Lock everything", callback_data="la:1"), Btn("Unlock everything", callback_data="la:0")],
             BACK,
         ]
+    elif panel == "auto":
+        text = (
+            "<b>Auto-moderation</b>\n"
+            "I read every member message and act on these categories. "
+            "Tap one to cycle its action: off → delete → warn → mute → ban.\n\n"
+            "<b>Flood control</b> mutes members for 30 minutes for sticker spam, "
+            "message bursts or the same text 3 times.\n\n"
+            "<i>Borderline matches are only ever warned. Admins and /allowedit members are skipped.</i>\n"
+            "Test a phrase: <code>/check text</code> · History: /filterlog"
+        )
+        rows = [[_tbtn(panel, "automod", "Auto-moderation", s)]]
+        rows += [
+            [Btn(f"{label} · {ACTION_LABEL[s[FILTER_COLUMNS[cat]]]}", callback_data=f"c:{cat}")]
+            for cat, (label, _) in automod.CATEGORIES.items()
+        ]
+        rows += [[_tbtn(panel, "antiflood", "Flood control", s)], BACK]
     elif panel == "warns":
         text = (
             "<b>Warning system</b>\n"
@@ -1398,6 +1856,7 @@ def panel_view(chat_id: int, panel: str, title: str = ""):
             f"{SCOPE_LABEL[s['edit_scope']].lower()}\n"
             f"Media timer — <b>{media}</b>, {SCOPE_LABEL[s['media_scope']].lower()}\n"
             f"Explicit-media filter — <b>{_state(s['nsfw'])}</b>, {SCOPE_LABEL[s['nsfw_scope']].lower()}\n"
+            f"Auto-moderation — <b>{_state(s['automod'])}</b>, flood control {_state(s['antiflood'])}\n"
             f"Content locks — <b>{', '.join(active_locks) or 'none'}</b>\n"
             f"Warnings — <b>{s['warn_limit']}</b> then {s['warn_action']}\n"
             f"Greetings — <b>{_state(s['welcome_on'])}</b>\n\n"
@@ -1405,9 +1864,10 @@ def panel_view(chat_id: int, panel: str, title: str = ""):
         )
         rows = [
             [Btn("Edit protection", callback_data="s:edit"), Btn("Media timer", callback_data="s:media")],
-            [Btn("Explicit filter", callback_data="s:nsfw"), Btn("Content locks", callback_data="s:locks")],
-            [Btn("Warnings", callback_data="s:warns"), Btn("Greetings", callback_data="s:welcome")],
-            [Btn("Housekeeping", callback_data="s:clean"), Btn("Close", callback_data="s:close")],
+            [Btn("Explicit filter", callback_data="s:nsfw"), Btn("Auto-moderation", callback_data="s:auto")],
+            [Btn("Content locks", callback_data="s:locks"), Btn("Warnings", callback_data="s:warns")],
+            [Btn("Greetings", callback_data="s:welcome"), Btn("Housekeeping", callback_data="s:clean")],
+            [Btn("Close", callback_data="s:close")],
         ]
     return text, InlineKeyboardMarkup(rows)
 
@@ -1434,6 +1894,24 @@ HELP_SECTIONS = {
         "/allowmedia — never remove a member's media\n"
         "/revokemedia — take that back\n"
         "/allowlist — see everyone with an exemption",
+    ),
+    "auto": (
+        "Auto-moderation",
+        "<b>Auto-moderation</b>\n"
+        "<i>Catches the usual trouble in large public groups, in Hindi, Hinglish and English.</i>\n\n"
+        "• <b>Promotion &amp; scams</b> — invite links, \"join my group\", bio links, "
+        "earning and job scams, paid services\n"
+        "• <b>DM baiting</b> — \"girls DM me\", pulling members into private chats\n"
+        "• <b>Incest</b> and <b>cuckold</b> content\n"
+        "• <b>Sexual talk</b>, <b>maa-behen abuse</b>, everyday swearing\n"
+        "• <b>Flood control</b> — sticker spam, bursts, copy-paste repeats\n"
+        "• <b>Explicit media</b> — strikes lead to a ban; adult sticker packs are blocked\n\n"
+        "/automod — choose an action per category\n"
+        "/check <code>text</code> — see how a message would be treated\n"
+        "/filterlog — recent automatic actions\n"
+        "/blockpack — block the replied sticker's pack\n"
+        "/unblockpack — allow a pack again\n"
+        "/packs — list blocked packs",
     ),
     "content": (
         "Content control",
@@ -1489,6 +1967,7 @@ def help_home(context) -> str:
         "Automated protection and moderation for Telegram groups.\n\n"
         "• Removes edited messages\n"
         "• Clears media on a timer and filters explicit content\n"
+        "• Removes scams, promotion, DM baiting and abusive content\n"
         "• Locks risky content types and blocks chosen keywords\n"
         "• Full moderation suite with warnings and reports\n\n"
         "<b>Getting started</b>\n"
@@ -1573,6 +2052,16 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _safe_edit(q, text, markup)
         return await q.answer("Switched on" if new else "Switched off")
 
+    if kind == "c" and parts[1] in FILTER_COLUMNS:  # cycle a filter's action
+        col = FILTER_COLUMNS[parts[1]]
+        actions = automod.ACTIONS
+        current = settings(chat.id)[col]
+        new = actions[(actions.index(current) + 1) % len(actions)] if current in actions else "off"
+        set_setting(chat.id, col, new)
+        text, markup = panel_view(chat.id, "auto", chat.title)
+        await _safe_edit(q, text, markup)
+        return await q.answer(f"{category_label(parts[1])}: {ACTION_LABEL[new]}")
+
     if kind == "la":  # lock / unlock every content type
         value = int(parts[1] == "1")
         for column, *_ in LOCKS.values():
@@ -1645,6 +2134,12 @@ ADMIN_COMMANDS = [
     ("allowmedia", "Exempt a member's media from removal"),
     ("revokemedia", "Withdraw a member's media exemption"),
     ("allowlist", "List members with exemptions"),
+    ("automod", "Auto-moderation settings"),
+    ("check", "Test how the filters treat a message"),
+    ("filterlog", "Recent automatic actions"),
+    ("blockpack", "Block the replied sticker's pack"),
+    ("unblockpack", "Allow a sticker pack again"),
+    ("packs", "List blocked sticker packs"),
     ("lock", "Lock a content type (files, videos, links...)"),
     ("unlock", "Unlock a content type"),
     ("locks", "Show content locks"),
@@ -1729,6 +2224,12 @@ def main():
             "media", False, "<b>Exemption withdrawn.</b>\n{}'s media follows the chat rules again."
         ),
         ("allowlist", "authlist"): cmd_allowlist,
+        ("automod", "filters"): cmd_automod,
+        ("check",): cmd_check,
+        ("filterlog",): cmd_filterlog,
+        ("blockpack",): cmd_blockpack,
+        ("unblockpack",): cmd_unblockpack,
+        ("packs",): cmd_packs,
         ("lock",): _lock_command(1),
         ("unlock",): _lock_command(0),
         ("locks",): cmd_locks,

@@ -4,7 +4,9 @@ Telegram groups ke liye automated protection aur moderation bot.
 
 - **Edit protection** — edited message hata deta hai (turant ya delay ke baad) aur user ko batata hai
 - **Media timer** — photo, video, sticker, GIF, file, voice tay samay baad gayab
-- **Explicit-media filter** — adult sticker / photo / video / GIF apne aap hatata hai
+- **Explicit-media filter** — adult sticker / photo / video / GIF apne aap hatata hai; 3 strike = ban, porn sticker packs poore block
+- **Auto-moderation** — promotion/scam, DM baiting, incest, cuckold, sexual talk aur maa-behen gaali pakad kar delete / warn / mute / ban
+- **Flood control** — sticker spam, message burst aur copy-paste repeat par 30 minute mute
 - **Content locks** — members ke links, forwards, files, videos, audio aur channel posts band
 - **Blocklist** — chune hue words/phrases wale messages, captions, file names aur forward sources hatao
 - **Moderation** — ban, kick, mute, warn (limit par automatic penalty), delete-with-action variants
@@ -29,6 +31,41 @@ Jahan user chunna ho: uske message par reply karo, ya user ID / `@username` likh
 | `/allowedit`, `/revokeedit` | Member ko edit ki chhoot do / wapas lo (locks aur blocklist se bhi chhoot) |
 | `/allowmedia`, `/revokemedia` | Member ka media kabhi na hate (timer aur filter dono se chhoot) |
 | `/allowlist` | Chhoot wale members ki list |
+
+### Auto-moderation
+
+Bade public groups ki aam problems ke liye — Hindi, Hinglish aur English dono samajhta hai
+(`s3x`, `c.u.c.k`, `𝓭𝓶` jaise tricks bhi).
+
+| Category | Default | Kya pakadta hai |
+| --- | --- | --- |
+| Promotion & scams | ban | invite links (t.me/+, WhatsApp, Discord), dusre group/channel ka @mention, "join my group", "sab log group join karo", bio link, earning/job scam, redeem code, paid service, naam mein link |
+| DM baiting | ban | "girls dm me", "koi ladki ho to dm karo", "dm for fun", personal chat pitch |
+| Incest | ban | incest/taboo/step-family words, apni family ke saath sexual baat |
+| Cuckold | ban | cuck/cuckson/cuckold, bull, hotwife, wife sharing/swap |
+| Sexual talk | warn | nudes, porn, sexting, explicit body words |
+| Maa-behen gaali | warn | madarchod, behenchod, "teri maa ki ..." |
+| Everyday swearing | off | bc, chutiya, lode... (chaho to on karo) |
+
+- Har category ka action `/automod` panel mein button daba ke badlo: off → delete → warn → mute (24h) → ban.
+- Pakka match = poora action; adhoora (borderline) match = sirf warning.
+- Edit karke baad mein scam daalne wale bhi pakde jaate hain.
+- Admins aur `/allowedit` wale members par filter nahi lagte.
+- Har notice ke neeche **Lift ban / Unmute / Withdraw warning** button hai — galti ho to ek tap mein wapas.
+
+| Command | Kaam |
+| --- | --- |
+| `/automod` | Auto-moderation settings (`/automod on` / `off`) |
+| `/check <text>` | Dekho koi message kis filter mein aata (kuch delete nahi hota) |
+| `/filterlog` | Pichhle automatic actions (7 din) |
+| `/blockpack` | Sticker par reply karo — poora pack block |
+| `/unblockpack` | Pack wapas allow |
+| `/packs` | Blocked packs ki list |
+
+**Explicit media strikes:** har explicit sticker/photo hatne par 1 strike; 24 ghante mein 3 strike = ban
+(`/settings` → Explicit filter se 2 / 3 / 5 / off). Jis sticker pack se explicit sticker aaye, wo pack
+us group mein apne aap block ho jaata hai; jin packs ke naam mein hi nsfw/porn/hentai/18+ jaisa ho, wo bhi.
+Shirtless ladke jaisi photos ab nahi hatti — male photo mein "breast" detection ke liye bahut zyada confidence chahiye.
 
 ### Content control
 
@@ -112,5 +149,6 @@ Naya code aane par update:
 - Settings, warnings, blocklist aur pending deletions SQLite mein save hote hain; restart ke baad bhi timers chalte rehte hain.
 - Bot ke apne messages 1 minute baad hat jaate hain (panel aur help 5 minute). Samay `/settings` → Housekeeping se badlo; report cards tab tak rehte hain jab tak admin action na le.
 - `/purgeuser` sirf wahi messages hata sakta hai jo bot ne pichhle 48 ghante mein dekhe hain.
+- Rules `automod.py` mein hain; `python test_automod.py` se test karo.
 - Explicit-media detection [NudeNet](https://github.com/notAI-tech/NudeNet) se locally hota hai. Video / GIF / animated sticker ka thumbnail scan hota hai, isliye detection 100% perfect nahi hai.
 - Bot copyrighted content ko khud nahi pehchaan sakta; locks aur blocklist se aap tay karte ho kya rokna hai.
