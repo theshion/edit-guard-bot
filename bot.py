@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import threading
 import time
 from collections import deque
 
@@ -64,6 +65,7 @@ db.row_factory = sqlite3.Row
 db.executescript(
     """
     PRAGMA journal_mode=WAL;
+    PRAGMA synchronous=NORMAL;
     CREATE TABLE IF NOT EXISTS chats(chat_id INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS auth(
         chat_id INTEGER, user_id INTEGER, kind TEXT, name TEXT,
@@ -226,21 +228,34 @@ def mention_of(msg) -> str:
     return link(u.id, u.first_name, u.username)
 
 
-_admin_cache: dict = {}
+# One admin-list fetch per chat every 2 minutes instead of one lookup per member.
+_admin_lists: dict = {}  # chat_id -> (admin ids, fetched at)
+_admin_locks: dict = {}
+ADMIN_TTL = 120
 
 
-async def is_admin(context, chat_id: int, user_id: int) -> bool:
-    key = (chat_id, user_id)
-    hit = _admin_cache.get(key)
-    if hit and hit[1] > time.time():
-        return hit[0]
-    try:
-        member = await context.bot.get_chat_member(chat_id, user_id)
-        result = member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
-    except TelegramError:
-        result = False
-    _admin_cache[key] = (result, time.time() + 60)
-    return result
+async def is_admin(context, chat_id: int, user_id: int, fresh: bool = False) -> bool:
+    """Is the user an admin of the chat? `fresh` re-checks (at most every 10s) - used when
+    someone is refused an admin command, so a newly promoted admin isn't kept waiting."""
+    hit = _admin_lists.get(chat_id)
+    now = time.time()
+    if hit and (now - hit[1] < ADMIN_TTL) and not (fresh and now - hit[1] > 10 and user_id not in hit[0]):
+        return user_id in hit[0]
+    lock = _admin_locks.setdefault(chat_id, asyncio.Lock())
+    async with lock:
+        hit = _admin_lists.get(chat_id)
+        if not hit or time.time() - hit[1] >= ADMIN_TTL or fresh and time.time() - hit[1] > 10:
+            try:
+                admins = await context.bot.get_chat_administrators(chat_id)
+                hit = ({a.user.id for a in admins}, time.time())
+                _admin_lists[chat_id] = hit
+            except TelegramError:  # e.g. a private chat
+                try:
+                    member = await context.bot.get_chat_member(chat_id, user_id)
+                    return member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+                except TelegramError:
+                    return False
+    return user_id in hit[0]
 
 
 async def sender_info(msg, context):
@@ -308,6 +323,7 @@ BLOCK_NOTICE = "⛔ {} — your message matched this chat's blocklist and was re
 
 # --------------------------------------------------------------- NSFW check
 _detector = None
+_scan_slot = asyncio.Semaphore(1)
 
 
 def nsfw_score(detections) -> float:
@@ -330,13 +346,26 @@ def nsfw_score(detections) -> float:
     return best
 
 
-def _nsfw_sync(path: str) -> float:
-    global _detector
-    if _detector is None:
-        from nudenet import NudeDetector
+_detector_lock = threading.Lock()
 
-        _detector = NudeDetector()
-    return nsfw_score(_detector.detect(path))
+
+def _load_detector():
+    global _detector
+    with _detector_lock:
+        if _detector is not None:
+            return _detector
+        try:
+            from nudenet import NudeDetector
+
+            _detector = NudeDetector()
+        except Exception as e:
+            log.warning("could not load the explicit-media model: %s", e)
+    return _detector
+
+
+def _nsfw_sync(path: str) -> float:
+    detector = _load_detector()
+    return nsfw_score(detector.detect(path)) if detector else 0.0
 
 
 def _scannable(msg):
@@ -363,7 +392,8 @@ async def is_nsfw(msg) -> float:
         fd, path = tempfile.mkstemp(suffix=".img")
         os.close(fd)
         await (await target.get_file()).download_to_drive(path)
-        return await asyncio.to_thread(_nsfw_sync, path)
+        async with _scan_slot:  # one scan at a time keeps CPU and memory in check
+            return await asyncio.to_thread(_nsfw_sync, path)
     except Exception as e:  # never let a scan failure break the bot
         log.warning("nsfw scan failed: %s", e)
         return 0.0
@@ -865,7 +895,10 @@ def group_only(func):
 def admin_only(func):
     @group_only
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        _, admin = await sender_info(update.effective_message, context)
+        msg = update.effective_message
+        _, admin = await sender_info(msg, context)
+        if not admin and msg.from_user and not msg.sender_chat:
+            admin = await is_admin(context, msg.chat_id, msg.from_user.id, fresh=True)
         if not admin:
             await reply(update.effective_message, "This command is reserved for chat admins.")
             return
@@ -2282,6 +2315,8 @@ PRIVATE_COMMANDS = [("start", "Get started"), ("help", "Browse all commands")]
 
 async def post_init(app: Application):
     """Publish the '/' command menus: a full list for admins, a short one for members."""
+    # Load the explicit-media model now, in the background, so the first scan isn't slow.
+    asyncio.get_running_loop().run_in_executor(None, _load_detector)
     as_commands = lambda items: [BotCommand(c, d) for c, d in items]  # noqa: E731
     bot = app.bot
     await bot.set_my_commands(as_commands(PRIVATE_COMMANDS), scope=BotCommandScopeAllPrivateChats())
@@ -2295,7 +2330,14 @@ def main():
     token = os.environ.get("BOT_TOKEN")
     if not token:
         raise SystemExit("Set the BOT_TOKEN environment variable (get one from @BotFather).")
-    app = Application.builder().token(token).post_init(post_init).build()
+    # concurrent_updates: a slow media scan no longer holds up every other message.
+    app = (
+        Application.builder()
+        .token(token)
+        .post_init(post_init)
+        .concurrent_updates(64)
+        .build()
+    )
 
     app.add_handler(TypeHandler(Update, track), group=-1)
     groups = filters.ChatType.GROUPS
