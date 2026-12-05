@@ -112,7 +112,6 @@ CHAT_COLUMNS = {
     "rules": "TEXT",
     "clean_service": "INTEGER DEFAULT 0",
     "notice_ttl": "INTEGER DEFAULT 0",
-    "automod": "INTEGER DEFAULT 1",
     "antiflood": "INTEGER DEFAULT 1",
     "nsfw_strikes": "INTEGER DEFAULT 3",
 }
@@ -128,6 +127,10 @@ if db.execute("PRAGMA user_version").fetchone()[0] < 1:
     # One-time upgrade: chats that never chose a notice lifetime get the 1-minute default.
     db.execute("UPDATE chats SET notice_ttl=? WHERE notice_ttl=0", (DEFAULT_NOTICE_TTL,))
     db.execute("PRAGMA user_version=1")
+if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+    # Hindi gaali is no longer filtered unless a chat switches it on with /gaali.
+    db.execute("UPDATE chats SET f_abuse='off' WHERE f_abuse='warn'")
+    db.execute("PRAGMA user_version=2")
 
 
 def settings(chat_id: int) -> sqlite3.Row:
@@ -442,6 +445,22 @@ def filter_actions(s) -> dict:
     return {cat: s[col] for cat, col in FILTER_COLUMNS.items()}
 
 
+def filters_on(s) -> bool:
+    return any(s[col] != "off" for col in FILTER_COLUMNS.values())
+
+
+# Each filter has its own on/off command, so switching one off leaves the rest alone.
+FILTER_COMMANDS = {
+    "promo": "promo",
+    "dmbait": "dmbait",
+    "incest": "incest",
+    "cuckold": "cuckold",
+    "sexual": "sexual",
+    "badwords": "badwords",
+    "abuse": "gaali",
+}
+
+
 def message_text(msg) -> str:
     """Text the filters read: message, caption, file names and hidden link targets."""
     parts = [msg.text, msg.caption]
@@ -554,9 +573,11 @@ async def punish(msg, context, uid: int, action: str, category: str, rule: str,
 
 async def run_automod(msg, context, s, uid: int) -> bool:
     """Classify the message and act on it. True when the message was handled."""
+    actions = filter_actions(s)
+    if not any(a != "off" for a in actions.values()):
+        return False
     text = message_text(msg)
     hits = automod.classify(text)
-    actions = filter_actions(s)
     action, hit = automod.resolve(hits, actions)
     if action != "ban" and actions["promo"] != "off":
         hits += await promo_signals(msg, context, text)
@@ -703,7 +724,7 @@ async def on_edit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid, admin = await sender_info(msg, context)
     trusted = is_authed(msg.chat_id, uid, "edit")
     # Scam text edited into an old message is punished like a new message would be.
-    if s["automod"] and not admin and not trusted and await run_automod(msg, context, s, uid):
+    if not admin and not trusted and await run_automod(msg, context, s, uid):
         return
     if s["edit_on"] and not trusted and not (admin and s["edit_scope"] == "user"):
         mention = mention_of(msg)
@@ -733,7 +754,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     media = is_media(msg)
     terms = blocked_terms(chat_id)
     locks_on = any(s[column] for column, *_ in LOCKS.values())
-    if not (locks_on or terms or s["automod"] or s["antiflood"] or media):
+    if not (locks_on or terms or filters_on(s) or s["antiflood"] or media):
         return
 
     if s["lock_channels"] and msg.sender_chat and msg.sender_chat.id != chat_id:
@@ -746,7 +767,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid, admin = await sender_info(msg, context)
     # Filters, flood control, locks and the blocklist apply to regular members only.
     if not admin and not is_authed(chat_id, uid, "edit"):
-        if s["automod"] and await run_automod(msg, context, s, uid):
+        if await run_automod(msg, context, s, uid):
             return
         if s["antiflood"] and not msg.sender_chat:
             flood = flood_check(msg, uid)
@@ -1559,11 +1580,56 @@ async def cmd_whois(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @admin_only
 async def cmd_automod(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
-    arg = context.args[0].lower() if context.args else ""
-    if arg in ("on", "off"):
-        set_setting(msg.chat_id, "automod", int(arg == "on"))
     text, markup = panel_view(msg.chat_id, "auto", msg.chat.title)
     await reply(msg, text, markup, ttl=long_ttl(msg.chat_id))
+
+
+FILTER_OUTCOME = {
+    "delete": "Matching messages will be deleted.",
+    "warn": "Matching messages will be deleted and the sender warned.",
+    "mute": "Matching messages will be deleted and the sender muted for 24 hours.",
+    "ban": "Matching messages will be deleted and the sender banned.",
+}
+
+
+def _filter_command(cat: str):
+    name = FILTER_COMMANDS[cat]
+    label, default = automod.CATEGORIES[cat]
+
+    @admin_only
+    async def handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg = update.effective_message
+        arg = context.args[0].lower() if context.args else ""
+        if arg == "on":
+            arg = default if default != "off" else "delete"
+        if arg in automod.ACTIONS:
+            set_setting(msg.chat_id, FILTER_COLUMNS[cat], arg)
+            note = "Switched off. Other filters are unchanged." if arg == "off" else FILTER_OUTCOME[arg]
+            return await reply(msg, f"<b>{html.escape(label)}: {ACTION_LABEL[arg]}</b>\n{note}")
+        current = settings(msg.chat_id)[FILTER_COLUMNS[cat]]
+        await reply(
+            msg,
+            f"<b>{html.escape(label)}</b> is set to <b>{ACTION_LABEL[current]}</b>.\n\n"
+            f"<code>/{name} on</code> · <code>/{name} off</code>\n"
+            f"Or choose: <code>/{name} delete</code>, <code>warn</code>, <code>mute</code>, <code>ban</code>",
+        )
+
+    return handler
+
+
+@admin_only
+async def cmd_antiflood(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    arg = context.args[0].lower() if context.args else ""
+    if arg in ("on", "off"):
+        set_setting(msg.chat_id, "antiflood", int(arg == "on"))
+        return await reply(msg, f"<b>Flood control switched {arg}.</b> Other filters are unchanged.")
+    state = _state(settings(msg.chat_id)["antiflood"])
+    await reply(
+        msg,
+        f"<b>Flood control is {state}.</b>\nSwitch it with <code>/antiflood on</code> or "
+        "<code>/antiflood off</code>.",
+    )
 
 
 @admin_only
@@ -1596,8 +1662,6 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not hits:
         lines.append("  No filter matched.")
     verdict = ACTION_LABEL[action] if action else "No action"
-    if not s["automod"]:
-        verdict += " — but auto-moderation is switched off"
     lines.append(f"\nResult: <b>{verdict}</b>")
     await reply(msg, "\n".join(lines))
 
@@ -1700,7 +1764,7 @@ CHOICES = {
     "media_scope": SCOPES,
     "nsfw_strikes": ((0, "Off"), (2, "2"), (3, "3"), (5, "5")),
 }
-TOGGLES = {"edit_on", "nsfw", "welcome_on", "clean_service", "automod", "antiflood"} | {
+TOGGLES = {"edit_on", "nsfw", "welcome_on", "clean_service", "antiflood"} | {
     col for col, *_ in LOCKS.values()
 }
 SCOPE_LABEL = dict(SCOPES)
@@ -1803,15 +1867,18 @@ def panel_view(chat_id: int, panel: str, title: str = ""):
     elif panel == "auto":
         text = (
             "<b>Auto-moderation</b>\n"
-            "I read every member message and act on these categories. "
-            "Tap one to cycle its action: off → delete → warn → mute → ban.\n\n"
-            "<b>Flood control</b> mutes members for 30 minutes for sticker spam, "
-            "message bursts or the same text 3 times.\n\n"
+            "Each filter works on its own — switching one off leaves the others running. "
+            "Tap a filter to cycle its action: off → delete → warn → mute → ban.\n\n"
+            + "\n".join(
+                f"<code>/{FILTER_COMMANDS[cat]} on|off</code> — {html.escape(label)}"
+                for cat, (label, _) in automod.CATEGORIES.items()
+            )
+            + "\n<code>/antiflood on|off</code> — flood control (30 min mute for sticker spam, "
+            "bursts, or the same text 3 times)\n\n"
             "<i>Borderline matches are only ever warned. Admins and /allowedit members are skipped.</i>\n"
             "Test a phrase: <code>/check text</code> · History: /filterlog"
         )
-        rows = [[_tbtn(panel, "automod", "Auto-moderation", s)]]
-        rows += [
+        rows = [
             [Btn(f"{label} · {ACTION_LABEL[s[FILTER_COLUMNS[cat]]]}", callback_data=f"c:{cat}")]
             for cat, (label, _) in automod.CATEGORIES.items()
         ]
@@ -1856,7 +1923,8 @@ def panel_view(chat_id: int, panel: str, title: str = ""):
             f"{SCOPE_LABEL[s['edit_scope']].lower()}\n"
             f"Media timer — <b>{media}</b>, {SCOPE_LABEL[s['media_scope']].lower()}\n"
             f"Explicit-media filter — <b>{_state(s['nsfw'])}</b>, {SCOPE_LABEL[s['nsfw_scope']].lower()}\n"
-            f"Auto-moderation — <b>{_state(s['automod'])}</b>, flood control {_state(s['antiflood'])}\n"
+            f"Auto-moderation — <b>{sum(s[c] != 'off' for c in FILTER_COLUMNS.values())} of "
+            f"{len(FILTER_COLUMNS)}</b> filters on, flood control {_state(s['antiflood'])}\n"
             f"Content locks — <b>{', '.join(active_locks) or 'none'}</b>\n"
             f"Warnings — <b>{s['warn_limit']}</b> then {s['warn_action']}\n"
             f"Greetings — <b>{_state(s['welcome_on'])}</b>\n\n"
@@ -1903,10 +1971,13 @@ HELP_SECTIONS = {
         "earning and job scams, paid services\n"
         "• <b>DM baiting</b> — \"girls DM me\", pulling members into private chats\n"
         "• <b>Incest</b> and <b>cuckold</b> content\n"
-        "• <b>Sexual talk</b>, <b>maa-behen abuse</b>, everyday swearing\n"
+        "• <b>Sexual requests</b> and <b>dirty English words</b> (pussy, rape...)\n"
+        "• <b>Hindi maa-behen gaali</b> — off unless you switch it on\n"
         "• <b>Flood control</b> — sticker spam, bursts, copy-paste repeats\n"
         "• <b>Explicit media</b> — strikes lead to a ban; adult sticker packs are blocked\n\n"
-        "/automod — choose an action per category\n"
+        "/automod — all filters in one panel\n"
+        "/promo · /dmbait · /incest · /cuckold · /sexual · /badwords · /gaali · /antiflood "
+        "— each takes <code>on</code> / <code>off</code> (or delete, warn, mute, ban)\n"
         "/check <code>text</code> — see how a message would be treated\n"
         "/filterlog — recent automatic actions\n"
         "/blockpack — block the replied sticker's pack\n"
@@ -2134,7 +2205,15 @@ ADMIN_COMMANDS = [
     ("allowmedia", "Exempt a member's media from removal"),
     ("revokemedia", "Withdraw a member's media exemption"),
     ("allowlist", "List members with exemptions"),
-    ("automod", "Auto-moderation settings"),
+    ("automod", "Auto-moderation panel"),
+    ("promo", "Promotion & scam filter on/off"),
+    ("dmbait", "DM-baiting filter on/off"),
+    ("incest", "Incest filter on/off"),
+    ("cuckold", "Cuckold filter on/off"),
+    ("sexual", "Sexual-requests filter on/off"),
+    ("badwords", "Dirty English words filter on/off"),
+    ("gaali", "Hindi maa-behen gaali filter on/off"),
+    ("antiflood", "Flood control on/off"),
     ("check", "Test how the filters treat a message"),
     ("filterlog", "Recent automatic actions"),
     ("blockpack", "Block the replied sticker's pack"),
@@ -2225,6 +2304,8 @@ def main():
         ),
         ("allowlist", "authlist"): cmd_allowlist,
         ("automod", "filters"): cmd_automod,
+        ("antiflood",): cmd_antiflood,
+        **{(FILTER_COMMANDS[cat],): _filter_command(cat) for cat in automod.CATEGORIES},
         ("check",): cmd_check,
         ("filterlog",): cmd_filterlog,
         ("blockpack",): cmd_blockpack,

@@ -19,9 +19,9 @@ CATEGORIES = {
     "dmbait": ("DM baiting", "ban"),
     "incest": ("Incest content", "ban"),
     "cuckold": ("Cuckold content", "ban"),
-    "sexual": ("Sexual talk", "warn"),
-    "abuse": ("Family abuse (maa-behen)", "warn"),
-    "gaali": ("Everyday swearing", "off"),
+    "sexual": ("Sexual requests", "warn"),
+    "badwords": ("Dirty English words", "delete"),
+    "abuse": ("Hindi maa-behen gaali", "off"),
 }
 ACTIONS = ("off", "delete", "warn", "mute", "ban")
 ACTION_RANK = {a: i for i, a in enumerate(ACTIONS)}
@@ -160,18 +160,19 @@ RULES = _compile([
 
     # ------------------------------------------------------------------ sexual
     ("sexual", STRONG, "explicit request", r"\b(?:nudes?|porn\w*|xxx|sex\s?chat|sexting|sext|horny|blowjob|handjob|masturbat\w*|muth\s?(?:mar|maar)\w*)\b"),
-    ("sexual", STRONG, "explicit body", r"\b(?:boobs?|tits|pussy|choot|chudai|chud(?:wa|va)\w*|lund|lun\s?(?:lo|loge|logi|lena|legi|chus\w*)|dick\s?(?:pic|pics|photo|rate))\b"),
+    ("sexual", STRONG, "explicit talk", r"\b(?:chudai|chud(?:wa|va)\w*|lun\s?(?:lo|loge|logi|lena|legi|chus\w*)|dick\s?(?:pic|pics|photo|rate))\b"),
     ("sexual", STRONG, "explicit media ask", r"\b(?:send|bhej\w*|dikha\w*|show)\s(?:\w+\s)?(?:nude\w*|nangi|nanga|boobs?|body|pics?\s?(?:without|bina))|\b(?:nangi|sexy|hot)\s(?:pic|pics|photo|photos|video|vid|vc|video\s?call)\b|\bm\d{2}\s?horny\b"),
     ("sexual", STRONG, "devanagari", r"(?:चुदाई|चूत|लंड|सेक्स|नंगी|पोर्न)"),
 
     # ------------------------------------------------------------------- abuse
     ("abuse", STRONG, "maa-behen gaali", r"\b(?:madarchod\w*|maderchod\w*|madharchod\w*|behenchod\w*|bhenchod\w*|behnchod\w*|bahenchod\w*|tmkc|mkc|tbkc|motherfucker\w*|sisterfucker\w*|maa\s?ki\s?(?:chut|choot|aankh)|maa\s?chud\w*|maiya\s?chud\w*|behen\s?(?:ke|ki)\s?(?:lode|lund|chut|laude)|maa\s?ke\s?(?:lode|laude))"),
     ("abuse", STRONG, "family gaali", rf"\b{YOURS}\s(?:\w+\s){{0,2}}?(?:{FAMILY})\b.*\b(?:{ACT}|randi\w*|raand|rand\b|gaand|gand\b|ki\s?chut|bhosd\w*)"),
-    ("abuse", STRONG, "slur", r"\b(?:randi\w*|raand|randwa|randibaaz|bhosd\w*|whore|slut)\b"),
+    ("abuse", STRONG, "slur", r"\b(?:randi\w*|raand|randwa|randibaaz|bhosd\w*)\b"),
     ("abuse", STRONG, "devanagari", r"(?:मादरचोद|बहनचोद|भोसड|रंडी|भड़वा|भडवा)"),
 
-    # ------------------------------------------------------------- swearing
-    ("gaali", WEAK, "swearing", r"\b(?:bc|mc|bkl|bkc|chutiy\w*|chutiye|lod[eu]|lavde|lawde|laude|lavda|lawda|gandu|gaandu|harami\w*|kamine?|kutt[aei]|kutiya|fuck|fucking|wtf|stfu|mf|bsdk|bhadw\w*|bhadv\w*|bitch\w*|hijd\w*|chakka)\b"),
+    # ---------------------------------------------------- dirty English words
+    # Only the really filthy ones; everyday "fuck"/"wtf" and Hindi swearing are left alone.
+    ("badwords", STRONG, "dirty word", r"\b(?:pus+y|pus+ies|cunt\w*|cock(?:s|sucker\w*)?|dick(?:s|head\w*)?|motherfuck\w*|fucker\w*|whore\w*|slut\w*|rap(?:e|ed|es|ing|ist\w*)|blowjob\w*|handjob\w*|cumshot\w*|anal|boobs?|boobies|tits|titties|nudes?|porn\w*)\b"),
 ])
 
 _CATEGORY_ORDER = list(CATEGORIES)

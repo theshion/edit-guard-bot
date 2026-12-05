@@ -5,7 +5,7 @@ Telegram groups ke liye automated protection aur moderation bot.
 - **Edit protection** — edited message hata deta hai (turant ya delay ke baad) aur user ko batata hai
 - **Media timer** — photo, video, sticker, GIF, file, voice tay samay baad gayab
 - **Explicit-media filter** — adult sticker / photo / video / GIF apne aap hatata hai; 3 strike = ban, porn sticker packs poore block
-- **Auto-moderation** — promotion/scam, DM baiting, incest, cuckold, sexual talk aur maa-behen gaali pakad kar delete / warn / mute / ban
+- **Auto-moderation** — promotion/scam, DM baiting, incest, cuckold, sexual requests aur gande English words pakad kar delete / warn / mute / ban; har filter ka alag on/off
 - **Flood control** — sticker spam, message burst aur copy-paste repeat par 30 minute mute
 - **Content locks** — members ke links, forwards, files, videos, audio aur channel posts band
 - **Blocklist** — chune hue words/phrases wale messages, captions, file names aur forward sources hatao
@@ -43,11 +43,29 @@ Bade public groups ki aam problems ke liye — Hindi, Hinglish aur English dono 
 | DM baiting | ban | "girls dm me", "koi ladki ho to dm karo", "dm for fun", personal chat pitch |
 | Incest | ban | incest/taboo/step-family words, apni family ke saath sexual baat |
 | Cuckold | ban | cuck/cuckson/cuckold, bull, hotwife, wife sharing/swap |
-| Sexual talk | warn | nudes, porn, sexting, explicit body words |
-| Maa-behen gaali | warn | madarchod, behenchod, "teri maa ki ..." |
-| Everyday swearing | off | bc, chutiya, lode... (chaho to on karo) |
+| Sexual requests | warn | nudes maangna, porn bhejo, sexting, "M15 horny" |
+| Dirty English words | delete | pussy, rape, slut, whore, dick, boobs, porn... |
+| Hindi maa-behen gaali | off | madarchod, "teri maa ki ..." (chaho to `/gaali on`) |
 
-- Har category ka action `/automod` panel mein button daba ke badlo: off → delete → warn → mute (24h) → ban.
+Normal gaali (bc, chutiya, lode, wtf) par bot kuch nahi karta.
+
+**Har filter alag hai** — ek band karne se baaki chalte rehte hain:
+
+| Command | Filter |
+| --- | --- |
+| `/promo on` / `off` | Promotion & scams |
+| `/dmbait on` / `off` | DM baiting |
+| `/incest on` / `off` | Incest |
+| `/cuckold on` / `off` | Cuckold |
+| `/sexual on` / `off` | Sexual requests |
+| `/badwords on` / `off` | Dirty English words |
+| `/gaali on` / `off` | Hindi maa-behen gaali |
+| `/antiflood on` / `off` | Flood control |
+
+`on`/`off` ki jagah action bhi likh sakte ho: `/sexual ban`, `/badwords warn`, `/promo mute`.
+Ya `/automod` panel mein button daba ke: off → delete → warn → mute (24h) → ban.
+
+- Command ke saath kuch na likho (jaise `/promo`) to current setting dikhti hai.
 - Pakka match = poora action; adhoora (borderline) match = sirf warning.
 - Edit karke baad mein scam daalne wale bhi pakde jaate hain.
 - Admins aur `/allowedit` wale members par filter nahi lagte.
@@ -55,7 +73,7 @@ Bade public groups ki aam problems ke liye — Hindi, Hinglish aur English dono 
 
 | Command | Kaam |
 | --- | --- |
-| `/automod` | Auto-moderation settings (`/automod on` / `off`) |
+| `/automod` | Saare filters ek panel mein |
 | `/check <text>` | Dekho koi message kis filter mein aata (kuch delete nahi hota) |
 | `/filterlog` | Pichhle automatic actions (7 din) |
 | `/blockpack` | Sticker par reply karo — poora pack block |

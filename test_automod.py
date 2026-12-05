@@ -46,7 +46,14 @@ CASES = [
     ("teri maa ki chut", "abuse", automod.STRONG),
     ("madarchod", "abuse", automod.STRONG),
     ("Apni maa ki chut se vibrator hta lio", "abuse", automod.STRONG),
-    ("bc kya kar raha hai", "gaali", automod.WEAK),
+    ("bc kya kar raha hai", None, None),
+    ("chutiya hai kya lode", None, None),
+    ("pussy", "badwords", automod.STRONG),
+    ("send pusssy pics", "badwords", automod.STRONG),
+    ("isko rape kar dunga", "badwords", automod.STRONG),
+    ("you slut", "badwords", automod.STRONG),
+    ("rapper badshah ka gaana grape juice therapist", None, None),
+    ("what the fuck yaar", None, None),
     ("bohot grand party thi, bakchodi mat kar", None, None),
     # commands are never classified
     ("/ban spam", None, None),
@@ -67,8 +74,8 @@ def main():
     for text, cat, strength in CASES:
         hits = [h for h in automod.classify(text) if cat is None or h.category == cat]
         if cat is None:
-            # Innocent text: nothing strong in a punishing category, and no weak hits outside gaali.
-            wrong = [h for h in hits if h.category != "gaali"]
+            # Innocent text: nothing may match (Hindi maa-behen gaali is off by default, so ignore it).
+            wrong = [h for h in hits if h.category != "abuse"]
             ok = not wrong
             got = wrong
         else:
