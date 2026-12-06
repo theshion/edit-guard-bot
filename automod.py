@@ -22,6 +22,7 @@ CATEGORIES = {
     "sexual": ("Sexual requests", "warn"),
     "badwords": ("Dirty English words", "delete"),
     "abuse": ("Hindi maa-behen gaali", "off"),
+    "phone": ("Phone numbers", "warn"),
 }
 ACTIONS = ("off", "delete", "warn", "mute", "ban")
 ACTION_RANK = {a: i for i, a in enumerate(ACTIONS)}
@@ -181,6 +182,55 @@ RULES = _compile([
 
 _CATEGORY_ORDER = list(CATEGORIES)
 
+# ----------------------------------------------------------- phone numbers
+# Digits with spaces, dots, dashes or brackets between them: "063943 66268", "+91 98765-43210".
+_DIGIT_RUN = re.compile(r"\+?\d(?:[\s.\-()/]{0,3}\d){8,15}")
+_MOBILE = re.compile(
+    r"(?:91|0)?[6-9]\d{9}"      # India (and Nepal's 97x/98x)
+    r"|(?:92|0)3\d{9}"          # Pakistan
+    r"|(?:880|0)1[3-9]\d{8}"    # Bangladesh
+)
+_TG_ID = re.compile(r"\b(?:id|uid|user\s?id|chat\s?id|tg\s?id)\b")
+_KEYCAP = re.compile("[\ufe0f\u20e3]")
+_PHONE_CONTEXT = re.compile(
+    r"\b(?:call\w*|cal|kol|whatsapp|whtsapp|watsapp|wp|wa|imo|signal|sms|text|msg|message|contact|ping|"
+    r"number|numbr|no|num|mob(?:ile)?|ph(?:one)?|personal|private|baat|bat|dm)\b"
+)
+
+
+def phone_number(text: str):
+    """The first phone number in the text (digits only), or None."""
+    t = _KEYCAP.sub("", base_text(text))
+    for m in _DIGIT_RUN.finditer(t):
+        raw = m.group()
+        digits = re.sub(r"\D", "", raw)
+        if "00000" in digits or len(set(digits)) <= 2:  # amounts like 7000000000, 9999999999
+            continue
+        if raw.startswith("+") and 10 <= len(digits) <= 14:
+            return digits
+        # A bare 10-digit number next to "id" is a Telegram user id, not a phone.
+        if len(digits) == 10 and raw.isdigit() and _TG_ID.search(t):
+            continue
+        # The run may carry extra digits after the number ("98765 43210 2 baje"):
+        # try it whole, then cut at each separator.
+        acc = ""
+        for part in re.split(r"[^\d]+", raw):
+            acc += part
+            if _MOBILE.fullmatch(acc):
+                return acc
+        if _MOBILE.fullmatch(digits[:12]) or _MOBILE.fullmatch(digits[:11]) or _MOBILE.fullmatch(digits[:10]):
+            if len(digits) <= 11:
+                return digits
+    return None
+
+
+def _phone_hit(text: str):
+    if not phone_number(text):
+        return None
+    if _PHONE_CONTEXT.search(normalize(text)):
+        return Hit("phone", STRONG, "phone number")
+    return Hit("phone", WEAK, "phone number")
+
 
 def classify(text: str) -> list:
     """All rule hits for a message, at most one (the strongest) per category."""
@@ -193,6 +243,9 @@ def classify(text: str) -> list:
             continue
         if rx.search(t):
             best[cat] = Hit(cat, strength, name)
+    phone = _phone_hit(text)
+    if phone:
+        best["phone"] = phone
     return sorted(best.values(), key=lambda h: _CATEGORY_ORDER.index(h.category))
 
 

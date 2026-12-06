@@ -488,6 +488,7 @@ FILTER_COMMANDS = {
     "sexual": "sexual",
     "badwords": "badwords",
     "abuse": "gaali",
+    "phone": "phone",
 }
 
 
@@ -2128,10 +2129,11 @@ HELP_SECTIONS = {
         "• <b>Incest</b> and <b>cuckold</b> content\n"
         "• <b>Sexual requests</b> and <b>dirty English words</b> (pussy, rape...)\n"
         "• <b>Hindi maa-behen gaali</b> — off unless you switch it on\n"
+        "• <b>Phone numbers</b> — \"98765 43210 call me\" and similar\n"
         "• <b>Flood control</b> — sticker spam, bursts, copy-paste repeats\n"
         "• <b>Explicit media</b> — strikes lead to a ban; adult sticker packs are blocked\n\n"
         "/automod — all filters in one panel\n"
-        "/promo · /dmbait · /incest · /cuckold · /sexual · /badwords · /gaali · /antiflood "
+        "/promo · /dmbait · /incest · /cuckold · /sexual · /badwords · /gaali · /phone · /antiflood "
         "— each takes <code>on</code> / <code>off</code> (or delete, warn, mute, ban)\n"
         "/check <code>text</code> — see how a message would be treated\n"
         "/filterlog — recent automatic actions\n"
@@ -2377,6 +2379,7 @@ ADMIN_COMMANDS = [
     ("sexual", "Sexual-requests filter on/off"),
     ("badwords", "Dirty English words filter on/off"),
     ("gaali", "Hindi maa-behen gaali filter on/off"),
+    ("phone", "Phone-number filter on/off"),
     ("antiflood", "Flood control on/off"),
     ("check", "Test how the filters treat a message"),
     ("filterlog", "Recent automatic actions"),

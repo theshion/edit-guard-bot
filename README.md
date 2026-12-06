@@ -42,13 +42,14 @@ Bade public groups ki aam problems ke liye — Hindi, Hinglish aur English dono 
 
 | Category | Default | Kya pakadta hai |
 | --- | --- | --- |
-| Promotion & scams | ban | invite links (t.me/+, WhatsApp, Discord), dusre group/channel ka @mention, "join my group", "sab log group join karo", bio link, earning/job scam, redeem code, paid service, naam mein link |
+| Promotion & scams | ban | account recovery/removal service, virtual number, "LMK :- @seller", trusted mm, invite links (t.me/+, WhatsApp, Discord), dusre group/channel ka @mention, "join my group", "sab log group join karo", bio link, earning/job scam, redeem code, paid service, naam mein link |
 | DM baiting | ban | "girls dm me", "koi ladki ho to dm karo", "dm for fun", personal chat pitch |
 | Incest | ban | incest/taboo/step-family words, apni family ke saath sexual baat |
 | Cuckold | ban | cuck/cuckson/cuckold, bull, hotwife, wife sharing/swap |
 | Sexual requests | warn | nudes maangna, porn bhejo, sexting, "M15 horny" |
 | Dirty English words | delete | pussy, rape, slut, whore, dick, boobs, porn... |
 | Hindi maa-behen gaali | off | madarchod, "teri maa ki ..." (chaho to `/gaali on`) |
+| Phone numbers | warn | "063943 66268 call me", "+91 98765-43210", 9️⃣8️⃣7️⃣... (Indian, Pakistani, Bangladeshi aur +country code wale) |
 
 Normal gaali (bc, chutiya, lode, wtf) par bot kuch nahi karta.
 
@@ -63,6 +64,7 @@ Normal gaali (bc, chutiya, lode, wtf) par bot kuch nahi karta.
 | `/sexual on` / `off` | Sexual requests |
 | `/badwords on` / `off` | Dirty English words |
 | `/gaali on` / `off` | Hindi maa-behen gaali |
+| `/phone on` / `off` | Phone numbers (default: warn) |
 | `/antiflood on` / `off` | Flood control |
 
 Har command ke jawab ke neeche buttons aate hain — **🗑 Delete · 🔇 Mute · 🚫 Ban · ⚠️ Warn · ⚪️ Off** — tap karke chuno ki us rule todne wale ko kya saza mile (abhi wala ● se dikhta hai).
