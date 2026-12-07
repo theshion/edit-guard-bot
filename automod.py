@@ -138,6 +138,9 @@ RULES = _compile([
     ("dmbait", STRONG, "girls only", rf"\b(?:{DM}|msg|message|text|ping|baat|bat|chat)\b[^.?!\n]{{0,15}}\bonly\s{GIRLS}\b|\bonly\s{GIRLS}\b[^.?!\n]{{0,15}}\b(?:{DM}|msg|message|text|ping)\b"),
     ("dmbait", STRONG, "personal chat pitch", r"\bcomfortable\b.*\b(?:personal|private)\s?(?:chat|msg|message)|\b(?:personal|private)\s?(?:chat|msg|message)\b.*\bcomfortable\b"),
     ("dmbait", WEAK, "asks for DMs", rf"\b{FIRST_PERSON}\s(?:\w+\s)?{DM}\b(?!\s?(?:\w+\s)?{NEG}\b)\s?(?:{INVITE}|$)|\b{DM}\sme\b(?!\s?(?:\w+\s)?{NEG}\b)\s?(?:{INVITE}|$)|^{DM}\s(?:me|karo|kro|kr|aao|aa\s?jao|for|anyone|koi)\b"),
+    # Hunting for girls: "any girl from Gujarat", "koi ladki hai kya", "any female online"
+    ("dmbait", WEAK, "girl hunting", rf"\b(?:any|anyy|koi|koii|is\s?there\s?any|are\s?there\s?any)\s(?:\w+\s)?{GIRLS}\b(?:\s(?:from|frm|here|online|on|in|of|se|hai|h|he|ho|hain|yaha|yahan|idhar|available|avl|single|alive|awake|jaagi|jagi|wanna|want|interested|for)\b|\s?\?|\s*$)"),
+    ("dmbait", WEAK, "tell in DM", rf"\b(?:{DM}|msg|message|text|ping)\s(?:me|kar|karo|kro|kr)\b[^.?!\n]{{0,15}}\b(?:i\s?will|i'?ll|will|batata|bataunga|bataungi|bata\s?dunga|bata\s?dungi|btata|btaunga|btaungi|bta\s?dunga|bataun|btau)\b"),
     ("dmbait", WEAK, "asks for DMs", rf"\bkoi\s(?:\w+\s)?{DM}\s?(?:karo|kro|kr|karlo|krlo|kare|kre|karega|aao)\b"),
 
     # -------------------------------------------------------- promotion / scam
