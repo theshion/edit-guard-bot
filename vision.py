@@ -364,6 +364,11 @@ def clip_scores(paths: list) -> dict:
             close = sims[:, mask].max(axis=1) >= MIN_SIM[cat]
             prob = probs[:, mask].sum(axis=1) * close
             out[cat] = float(prob.max())
+    # How much CLIP thinks the image is porn rather than anything else: a second opinion
+    # for the explicit classifier on drawings, where the classifier is unreliable.
+    porn = np.array([c == "porn" for c in cats])
+    if porn.any():
+        out["porn"] = float(probs[:, porn].sum(axis=1).max())
     return out
 
 
@@ -385,7 +390,7 @@ def analyse(paths: list, want=("nudity", "explicit", "gore", "drugs")) -> dict:
             scores["explicit"] = explicit_score(paths)
         except Exception as e:
             log.warning("nsfw classifier failed: %s", e)
-    if _clip is not None and set(want) & set(CATEGORIES):
+    if _clip is not None and set(want) & {*CATEGORIES, "explicit"}:
         try:
             scores.update(clip_scores(paths))
         except Exception as e:

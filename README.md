@@ -188,6 +188,7 @@ Sab kuch server par hi chalta hai — koi API key nahi, koi photo bahar nahi jaa
 | `NSFW_CORROBORATE` | `0.5` | NudeNet hit ke saath classifier ka kam se kam score |
 | `CLIP_GORE` / `CLIP_DRUGS` | `0.6` | Gore / drugs ki limit |
 | `CLIP_GORE_SIM` / `CLIP_DRUGS_SIM` | `0.30` / `0.28` | Photo description se kitni milni chahiye (zyada = kam strict) |
+| `STICKER_CLIP` | `0.3` | Sticker tabhi explicit maana jayega jab CLIP bhi itna porn samjhe (anime/cartoon galat pakadne se bachata hai) |
 
 ## Notes
 

@@ -50,6 +50,10 @@ MEDIA_MIN = {
     "drugs": float(os.environ.get("CLIP_DRUGS", "0.6")),
 }
 CORROBORATE = float(os.environ.get("NSFW_CORROBORATE", "0.5"))
+# Stickers are drawings, where the explicit classifier misfires (a blushing anime face
+# scored 0.8+). For them CLIP has to agree it looks pornographic, or NudeNet must fire.
+STICKER_CLIP = float(os.environ.get("STICKER_CLIP", "0.3"))
+STICKER_SOLO = 0.97  # classifier alone, only when CLIP isn't installed
 MAX_DOWNLOAD = 20_000_000  # bots can't download bigger files
 STRIKE_WINDOW = 24 * 3600
 AUTO_MUTE = 24 * 3600
@@ -133,6 +137,11 @@ if db.execute("PRAGMA user_version").fetchone()[0] < 2:
     # Hindi gaali is no longer filtered unless a chat switches it on with /gaali.
     db.execute("UPDATE chats SET f_abuse='off' WHERE f_abuse='warn'")
     db.execute("PRAGMA user_version=2")
+if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+    # Packs auto-blocked before stickers needed a second opinion may be harmless
+    # (a crying anime sticker was one). Real adult packs get learned again.
+    db.execute("DELETE FROM bad_packs WHERE source='auto'")
+    db.execute("PRAGMA user_version=3")
 
 
 def settings(chat_id: int) -> sqlite3.Row:
@@ -384,16 +393,24 @@ async def scan_media(msg, want=("nudity", "explicit", "gore", "drugs")) -> dict:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-def media_decision(scores: dict, checks) -> tuple:
-    """-> (kind, reason, score) for the first check that fires, else None."""
+def media_decision(scores: dict, checks, drawn: bool = False) -> tuple:
+    """-> (kind, reason, score) for the first check that fires, else None.
+
+    `drawn` is True for stickers, which need a second opinion before counting as explicit.
+    """
     if "nsfw" in checks:
         # NudeNet alone mistakes doughnuts and apples for breasts: when the classifier is
         # installed it has to agree (CORROBORATE) before a NudeNet hit counts.
         agrees = not scores.get("classifier") or scores.get("explicit", 0) >= CORROBORATE
         if scores.get("nudity", 0) > 0 and agrees:
             return "nsfw", "nudity", scores["nudity"]
-        if scores.get("explicit", 0) >= MEDIA_MIN["explicit"]:
-            return "nsfw", "explicit content", scores["explicit"]
+        explicit = scores.get("explicit", 0)
+        if explicit >= MEDIA_MIN["explicit"]:
+            if not drawn:
+                return "nsfw", "explicit content", explicit
+            porn = scores.get("porn")
+            if (porn is None and explicit >= STICKER_SOLO) or (porn is not None and porn >= STICKER_CLIP):
+                return "nsfw", "explicit content", explicit
     if "gore" in checks and scores.get("gore", 0) >= MEDIA_MIN["gore"]:
         return "gore", "graphic violence", scores["gore"]
     if "drugs" in checks and scores.get("drugs", 0) >= MEDIA_MIN["drugs"]:
@@ -685,7 +702,7 @@ async def media_verdict(msg, s, context, force: bool = False):
     want = {"gore", "drugs"} & checks
     if "nsfw" in checks:
         want |= {"nudity", "explicit"}
-    verdict = media_decision(await scan_media(msg, want), checks)
+    verdict = media_decision(await scan_media(msg, want), checks, drawn=bool(sticker))
     if not verdict:
         return None
     kind, reason, score = verdict
@@ -1098,12 +1115,15 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     scores = await scan_media(target)
     models = vision.available()
     s = settings(msg.chat_id)
-    verdict = media_decision(scores, {k for k in MEDIA_KINDS if s[k]}) if scores else None
+    verdict = media_decision(
+        scores, {k for k in MEDIA_KINDS if s[k]}, drawn=bool(target.sticker)) if scores else None
     lines = [f"<b>Media scan</b> · {scores.get('frames', 0)} frame(s)"]
     if models["nudity"]:
         lines.append(f"Nudity (NudeNet): {_bar(scores.get('nudity', 0), 0.01)}")
     if models["explicit"]:
         lines.append(f"Explicit (classifier): {_bar(scores.get('explicit', 0), MEDIA_MIN['explicit'])}")
+    if models["clip"] and target.sticker:
+        lines.append(f"Explicit (CLIP, stickers): {_bar(scores.get('porn', 0), STICKER_CLIP)}")
     if models["clip"]:
         lines += [
             f"Gore: {_bar(scores.get('gore', 0), MEDIA_MIN['gore'])}",
