@@ -43,6 +43,9 @@ DB_PATH = os.environ.get("DB_PATH", "bot.db")
 MAX_DELAY = 48 * 3600
 LOG_RETENTION = 48 * 3600  # how long message IDs are remembered for /purgeuser
 PACK_LEARN_SCORE = 0.7  # a sticker this explicit gets its whole pack blocked
+# Stickers from a pack the bot blocked by itself are removed without a strike: the pack
+# may hold harmless stickers too, and nobody should be banned for those.
+LEARNED_PACK = "auto-blocked sticker pack"
 # Score needed to act on each model's verdict (see vision.py). Raise if you see false alarms.
 MEDIA_MIN = {
     "explicit": float(os.environ.get("NSFW_MODEL_MIN", "0.8")),
@@ -679,10 +682,12 @@ async def pack_is_adult(bot, set_name: str) -> bool:
     return _pack_names[set_name]
 
 
-def pack_blocked(chat_id: int, set_name: str) -> bool:
-    return db.execute(
-        "SELECT 1 FROM bad_packs WHERE chat_id=? AND pack=?", (chat_id, set_name.lower())
-    ).fetchone() is not None
+def pack_blocked(chat_id: int, set_name: str):
+    """-> who blocked the pack ('auto' when the bot learned it, else an admin id), or None."""
+    row = db.execute(
+        "SELECT source FROM bad_packs WHERE chat_id=? AND pack=?", (chat_id, set_name.lower())
+    ).fetchone()
+    return (row["source"] or "admin") if row else None
 
 
 async def media_verdict(msg, s, context, force: bool = False):
@@ -693,8 +698,9 @@ async def media_verdict(msg, s, context, force: bool = False):
     checks = {k for k in MEDIA_KINDS if s[k] or force}
     sticker = msg.sticker
     if sticker and sticker.set_name:
-        if pack_blocked(msg.chat_id, sticker.set_name):
-            return "nsfw", "blocked sticker pack"
+        source = pack_blocked(msg.chat_id, sticker.set_name)
+        if source:
+            return "nsfw", LEARNED_PACK if source == "auto" else "blocked sticker pack"
         if "nsfw" in checks and await pack_is_adult(context.bot, sticker.set_name):
             return "nsfw", "adult sticker pack"
     if not checks:
@@ -720,7 +726,7 @@ async def explicit_strike(msg, context, s, uid: int, verdict, admin: bool = Fals
     kind, reason = verdict
     notice = MEDIA_NOTICE.format(mention_of(msg), MEDIA_KINDS[kind])
     limit = s["nsfw_strikes"]
-    if msg.sender_chat or not limit or admin:
+    if msg.sender_chat or not limit or admin or reason == LEARNED_PACK:
         if await delete(bot, chat_id, msg.message_id):
             await notify(bot, chat_id, notice)
         log_filter(chat_id, uid, "", kind, reason, "delete")
@@ -1133,7 +1139,8 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("<i>Some models aren't installed — rebuild with ./update.sh.</i>")
     if target.sticker and target.sticker.set_name:
         name = target.sticker.set_name
-        state = "blocked" if pack_blocked(msg.chat_id, name) else (
+        source = pack_blocked(msg.chat_id, name)
+        state = ("auto-blocked (/unblockpack to allow)" if source == "auto" else "blocked") if source else (
             "adult name" if await pack_is_adult(context.bot, name) else "ok")
         lines.append(f"Sticker pack <code>{html.escape(name)}</code>: {state}")
     outcome = f"would be removed ({MEDIA_KINDS[verdict[0]]})" if verdict else "would stay"

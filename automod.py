@@ -305,8 +305,9 @@ def mentions(text: str) -> list:
 
 # ----------------------------------------------------------- sticker packs
 NSFW_PACK = re.compile(
-    r"(?:^|[^a-z])(?:nsfw|18\+|xxx|porn\w*|hentai|lewd\w*|nude\w*|naked|horny|boobs?|tits|pussy|dick|cock|"
-    r"fuck\w*|chudai|nangi|ecchi|r34|rule\s?34|onlyfans|erotic\w*|sex|desi\s?bhabhi)(?:[^a-z]|$)",
+    # "fuck" and "horny jail" are everyday meme-pack words, not adult content.
+    r"(?:^|[^a-z])(?:nsfw|18\+|xxx|porn\w*|hentai|lewd\w*|nude\w*|naked|horny(?!\s?(?:jail|police|bonk))|boobs?|"
+    r"tits|pussy|dick|cock|chudai|nangi|ecchi|r34|rule\s?34|onlyfans|erotic\w*|sex|desi\s?bhabhi)(?:[^a-z]|$)",
     re.I,
 )
 

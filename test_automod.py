@@ -127,11 +127,12 @@ def main():
             bad += 1
             print(f"FAIL link {text!r}: expected {n}, got {got}")
     for name, expect in [("HotGirlsNSFW", True), ("desi_bhabhi_pack", True), ("Cute Cats", False),
-                         ("Essex FC", False), ("sex stickers", True), ("Sexy Boy Memes", False)]:
+                         ("Essex FC", False), ("sex stickers", True), ("Sexy Boy Memes", False),
+                         ("Fucking Memes", False), ("go to horny jail", False), ("horny girls", True)]:
         if automod.nsfw_pack_name(name) != expect:
             bad += 1
             print(f"FAIL pack {name!r}")
-    total = len(CASES) + len(LINKS) + 6
+    total = len(CASES) + len(LINKS) + 9
     print(f"{total - bad}/{total} passed")
     raise SystemExit(1 if bad else 0)
 
