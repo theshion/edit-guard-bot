@@ -217,6 +217,7 @@ Regex filters sirf wahi pakadte hain jo pehle se likha hai. AI naye tarike bhi s
   ko jaata hai. Claude batata hai kaunsi category hai (promo, dmbait, sexual...) — saza group ki usi
   category ki setting se milti hai, lekin **AI sirf message delete karta hai** — ban/mute/warn kabhi nahi
   (`AI_MAX_ACTION=warn` se badal sakte ho). Ban sirf pakke regex filters karte hain.
+- **Gaali par kuch nahi:** AI sirf promotion/scam, bacchon wala abuse material, DM baiting, incest, cuckold aur phone number dekhta hai. Gaali, gande shabd, sexual slang AI ke liye "none" hain — un par sirf aapke normal filters (`/badwords`, `/gaali`, `/sexual`) chalte hain.
 - **Pakka ho tab hi:** "high" confidence = poori saza, "medium" = sirf warn, "low" = kuch nahi.
 - **Speed:** AI background mein chalta hai, baaki bot slow nahi hota. Ek message ~1–3 second.
 - **`/report`** wale message bhi AI dekhta hai (suspicious na lage tab bhi). **`/check text`** AI ki raay bhi dikhata hai.

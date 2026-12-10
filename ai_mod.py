@@ -46,7 +46,10 @@ FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "clau
 
 # The AI's labels: the bot's own filter categories plus abuse material (counted as promotion).
 ABUSE = "abuse_material"
-LABELS = [*automod.CATEGORIES, ABUSE, "none"]
+# Swearing is part of the group's normal chat, so the AI never judges gaali, dirty
+# words or sexual slang - those stay with the regular filters the admins control.
+AI_CATEGORIES = ("promo", "dmbait", "incest", "cuckold", "phone")
+LABELS = [*AI_CATEGORIES, ABUSE, "none"]
 
 SYSTEM = """You moderate a large Indian Telegram group ("Random Chat group") where people chat in Hinglish (Hindi in Latin script), English and some Hindi. You get one message at a time and decide whether it breaks the group's rules.
 
@@ -56,14 +59,13 @@ Categories:
 - dmbait: luring people, usually girls, into private chats or calls — "girls dm me", "any girl from Delhi?", "koi ladki hai?", "msg me I will tell you", "call pe baat karo", "frndship karogi?" aimed at a girl.
 - incest: sexual talk about family members (mother, sister, cousin, bhabhi, step-family).
 - cuckold: cuckold, wife sharing, "bull" for couples, hotwife.
-- sexual: explicit sexual requests or talk — asking for nudes, sexting, offering to flash, describing sex acts, "18+ chat".
-- badwords: very filthy English words used at someone (pussy, slut, whore, rape threats). Everyday "fuck"/"wtf" is fine.
-- abuse: Hindi maa-behen gaali aimed at someone's mother or sister (madarchod, "teri maa ki ...").
 - phone: sharing a phone number.
-- none: everything else — normal chat, jokes, memes, mild swearing (bc, chutiya, lode, wtf), friendly flirting with nothing sexual, questions, complaints about bans.
+- none: everything else — normal chat, jokes, memes, questions, complaints, friendly flirting, and ALL swearing and gaali.
+
+Swearing is allowed in this group. Gaali and abuse of any kind — Hindi or English, even sexual gaali (madarchod, bhenchod, chutiya, lund, chut, randi, bsdk, "teri maa ki ...", fuck, slut, "please fuk me" as a joke) — is always "none".
 
 Common mistakes to avoid:
-- Insults and gaali ("apne baap ko bol", "rendi bot", "lund bot", "bsdk") are "none", unless it is maa-behen gaali ("abuse"). Mentioning a father, mother or sister is NOT incest unless the message is sexual about them.
+- Insults and gaali ("apne baap ko bol", "rendi bot", "lund bot", "bsdk", "teri maa ki ...") are "none". Mentioning a father, mother or sister is NOT incest — and neither is maa-behen gaali; incest means someone seriously talking about or seeking sex with family members.
 - Words like "video", "mp4", "gif", "meme", "sticker" or a file name are "none". Only call something abuse_material when it clearly offers, sells or asks for sexual content involving minors.
 - Pick a category only when the message itself clearly does what the category describes. If it is a joke, sarcasm, a complaint, or you would need to guess, answer "none".
 
@@ -110,7 +112,7 @@ class Verdict:
         if MIN_CONFIDENCE == "high" and self.confidence != "high":
             return None
         cat = "promo" if self.category == ABUSE else self.category
-        if cat not in automod.CATEGORIES:
+        if cat not in AI_CATEGORIES:
             return None
         strength = automod.STRONG if self.confidence == "high" else automod.WEAK
         return automod.Hit(cat, strength, (self.reason or "auto-review")[:120])
