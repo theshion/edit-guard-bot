@@ -175,7 +175,7 @@ Sab kuch server par hi chalta hai — koi API key nahi, koi photo bahar nahi jaa
 
 - Photo aur static sticker poore scan hote hain. Video, GIF aur video sticker se 4 frames + thumbnail nikaal ke scan hote hain (20 MB tak; usse badi file ka sirf thumbnail).
 - NudeNet akela donut aur seb (apple) ko bhi "breast" samajh leta hai, isliye NudeNet ka hit tabhi maana jaata hai jab classifier bhi agree kare.
-- CLIP tabhi action leta hai jab photo kisi gore/drug description se sabse zyada mile **aur** sach mein us jaisi dikhe; ketchup, train, video game, cake jaisi cheezein "safe" list mein hain.
+- CLIP tabhi action leta hai jab photo kisi gore/drug description se sabse zyada mile **aur** sach mein us jaisi dikhe; ketchup, train, video game, cake, dukaan/dry fruit wala, thele wala jaisi cheezein "safe" list mein hain.
 - 422 aam photos (COCO dataset — log, khana, beach, sports, gaadiyan) par test kiya: ek bhi galat delete nahi.
 - Galat delete ho raha ho ya kuch chhoot raha ho to us media par `/scan` karo aur score dekho, phir neeche wale variables se limit badlo.
 - Models `docker build` ke time download hote hain (`fetch_models.py`), checksum se verify hote hain; pehli baar `./update.sh` thoda time lega.

@@ -70,12 +70,11 @@ PROMPTS = {
     "drugs": [
         "lines of cocaine powder with a rolled banknote",
         "a person injecting heroin into their arm with a syringe",
-        "small plastic bags of illegal drugs for sale",
+        "tiny zip bags of white powder or pills",
         "a pile of ecstasy pills and drugs on a table",
         "marijuana buds and rolled joints",
         "a person smoking crack from a glass pipe",
         "crystal meth",
-        "a drug dealer selling packets of drugs",
     ],
     "safe": [
         "a selfie of a person",
@@ -156,6 +155,14 @@ PROMPTS = {
         "a cake or dessert close-up",
         "red fruit like strawberries or watermelon",
         "a bowl of fruit",
+        "a shopkeeper sitting in his shop",
+        "a street vendor selling food at a stall",
+        "a dry fruit and sweets shop",
+        "packets of snacks and namkeen in a shop",
+        "a weighing scale with a steel bowl",
+        "nuts, almonds and dry fruits",
+        "a grocery store",
+        "a reporter interviewing a man with a microphone",
     ],
 }
 CATEGORIES = ("gore", "drugs")  # what CLIP decides on
