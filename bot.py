@@ -147,12 +147,23 @@ if db.execute("PRAGMA user_version").fetchone()[0] < 3:
     # (a crying anime sticker was one). Real adult packs get learned again.
     db.execute("DELETE FROM bad_packs WHERE source='auto'")
     db.execute("PRAGMA user_version=3")
+if db.execute("PRAGMA user_version").fetchone()[0] < 4:
+    # Text filters only delete now; bans are left to NudeNet-confirmed explicit media.
+    for _col in FILTER_COLUMNS.values():
+        db.execute(f"UPDATE chats SET {_col}='delete' WHERE {_col} IN ('warn','mute','ban')")
+    db.execute("PRAGMA user_version=4")
+
+
+# New chats get the filters' current defaults explicitly: SQLite can't change a column's
+# default, and older databases still carry the earlier ones ('ban').
+_NEW_CHAT_COLS = ["chat_id", "notice_ttl", *FILTER_COLUMNS.values()]
+_NEW_CHAT_SQL = (f"INSERT OR IGNORE INTO chats({', '.join(_NEW_CHAT_COLS)}) "
+                 f"VALUES({', '.join('?' * len(_NEW_CHAT_COLS))})")
 
 
 def settings(chat_id: int) -> sqlite3.Row:
-    db.execute(
-        "INSERT OR IGNORE INTO chats(chat_id, notice_ttl) VALUES(?,?)", (chat_id, DEFAULT_NOTICE_TTL)
-    )
+    defaults = [automod.CATEGORIES[cat][1] for cat in FILTER_COLUMNS]
+    db.execute(_NEW_CHAT_SQL, (chat_id, DEFAULT_NOTICE_TTL, *defaults))
     return db.execute("SELECT * FROM chats WHERE chat_id=?", (chat_id,)).fetchone()
 
 
@@ -764,13 +775,19 @@ async def media_verdict(msg, s, context, force: bool = False):
     return kind, reason
 
 
+def confirmed_nudity(reason: str) -> bool:
+    """Only NudeNet-confirmed nudity counts towards a ban; every other media hit is just deleted."""
+    return reason.rsplit(" · ", 1)[-1] == "nudity"
+
+
 async def explicit_strike(msg, context, s, uid: int, verdict, admin: bool = False) -> None:
-    """Remove harmful media; repeat offenders are banned after the chat's strike limit."""
+    """Remove harmful media. Only media NudeNet confirms as nudity gives a strike, and
+    reaching the chat's strike limit (3 by default) within 24h means a ban."""
     bot, chat_id = context.bot, msg.chat_id
     kind, reason = verdict
     notice = MEDIA_NOTICE.format(mention_of(msg), MEDIA_KINDS[kind])
     limit = s["nsfw_strikes"]
-    if msg.sender_chat or not limit or admin or reason == LEARNED_PACK:
+    if msg.sender_chat or not limit or admin or not confirmed_nudity(reason):
         if await delete(bot, chat_id, msg.message_id):
             await notify(bot, chat_id, notice)
         log_filter(chat_id, uid, "", kind, reason, "delete")
@@ -1854,20 +1871,16 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not ai_mod.enabled():
         return await reply(
             msg,
-            "<b>AI moderation isn't set up.</b>\nThe bot owner has to start the free local model "
-            "(<code>./ai-local.sh</code>) or add an Anthropic API key on the server (see the README).",
+            "<b>AI moderation isn't set up on the server yet.</b>",
         )
     used, limit, waiting = ai_mod.usage()
     state = _state(settings(msg.chat_id)["ai"])
-    where = "free, on this server" if ai_mod.BACKEND == "local" else "Anthropic API"
-    reads = "every message" if ai_mod.MODE == "all" else "suspicious messages"
     await reply(
         msg,
         f"<b>AI moderation is {state}.</b>\n"
-        f"Model: <code>{html.escape(ai_mod.MODEL)}</code> ({where}) · reads {reads}\n"
         f"Checks today: {used}{f'/{limit}' if limit else ''} · waiting now: {waiting}\n"
-        "It reads messages the normal filters let through and acts using the same settings "
-        "(/promo, /dmbait, ...). Switch with <code>/ai on</code> or <code>/ai off</code>.",
+        "It reviews suspicious messages the normal filters let through and only ever deletes. "
+        "Switch with <code>/ai on</code> or <code>/ai off</code>.",
     )
 
 
@@ -1918,7 +1931,7 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not action and ai_mod.enabled() and s["ai"]:
         v = await ai_mod.judge(text)
         if v:
-            lines.append(f"  • AI: <b>{html.escape(v.category)}</b> ({v.confidence}) — {html.escape(v.reason)}")
+            lines.append(f"  • Auto-review: <b>{html.escape(v.category)}</b> ({v.confidence}) — {html.escape(v.reason)}")
             hit = v.hit()
             if hit:
                 action, _ = automod.resolve([hit], actions)
@@ -2244,7 +2257,7 @@ HELP_SECTIONS = {
         "• <b>Hindi maa-behen gaali</b> — off unless you switch it on\n"
         "• <b>Phone numbers</b> — \"98765 43210 call me\" and similar\n"
         "• <b>Flood control</b> — sticker spam, bursts, copy-paste repeats\n"
-        "• <b>Explicit media</b> — strikes lead to a ban; adult sticker packs are blocked\n\n"
+        "• <b>Explicit media</b> — removed; 3 confirmed nude posts in 24h mean a ban\n\n"
         "/automod — all filters in one panel\n"
         "/promo · /dmbait · /incest · /cuckold · /sexual · /badwords · /gaali · /phone · /antiflood "
         "— each takes <code>on</code> / <code>off</code> (or delete, warn, mute, ban)\n"

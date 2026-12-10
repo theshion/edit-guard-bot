@@ -113,7 +113,7 @@ class Verdict:
         if cat not in automod.CATEGORIES:
             return None
         strength = automod.STRONG if self.confidence == "high" else automod.WEAK
-        return automod.Hit(cat, strength, f"AI: {self.reason}"[:120])
+        return automod.Hit(cat, strength, (self.reason or "auto-review")[:120])
 
 
 _client = None

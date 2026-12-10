@@ -4,7 +4,7 @@ Telegram groups ke liye automated protection aur moderation bot.
 
 - **Edit protection** — edited message hata deta hai (turant ya delay ke baad) aur user ko batata hai
 - **Media timer** — photo, video, sticker, GIF, file, voice tay samay baad gayab
-- **Media filters** — porn (asli + cartoon/hentai), gore aur drugs wali photo / sticker / video / GIF apne aap hatata hai; video ke kai frames scan hote hain; 3 strike = ban, porn sticker packs poore block
+- **Media filters** — porn (asli + cartoon/hentai), gore aur drugs wali photo / sticker / video / GIF apne aap hatata hai; video ke kai frames scan hote hain; NudeNet confirm kare tab strike, 3 strike = ban; porn sticker packs poore block
 - **Auto-moderation** — promotion/scam, DM baiting, incest, cuckold, sexual requests aur gande English words pakad kar delete / warn / mute / ban; har filter ka alag on/off
 - **Flood control** — sticker spam, message burst aur copy-paste repeat par 30 minute mute
 - **Content locks** — members ke links, forwards, files, videos, audio aur channel posts band
@@ -42,16 +42,19 @@ Bade public groups ki aam problems ke liye — Hindi, Hinglish aur English dono 
 
 | Category | Default | Kya pakadta hai |
 | --- | --- | --- |
-| Promotion & scams | ban | account recovery/removal service, virtual number, "LMK :- @seller", trusted mm, invite links (t.me/+, WhatsApp, Discord), dusre group/channel ka @mention, "join my group", "sab log group join karo", bio link, earning/job scam, redeem code, paid service, naam mein link |
-| DM baiting | ban | "girls dm me", "koi ladki ho to dm karo", "dm for fun", personal chat pitch |
-| Incest | ban | incest/taboo/step-family words, apni family ke saath sexual baat |
-| Cuckold | ban | cuck/cuckson/cuckold, bull, hotwife, wife sharing/swap |
-| Sexual requests | warn | nudes maangna, porn bhejo, sexting, "M15 horny" |
+| Promotion & scams | delete | account recovery/removal service, virtual number, "LMK :- @seller", trusted mm, invite links (t.me/+, WhatsApp, Discord), dusre group/channel ka @mention, "join my group", "sab log group join karo", bio link, earning/job scam, redeem code, paid service, naam mein link |
+| DM baiting | delete | "girls dm me", "koi ladki ho to dm karo", "dm for fun", personal chat pitch |
+| Incest | delete | incest/taboo/step-family words, apni family ke saath sexual baat |
+| Cuckold | delete | cuck/cuckson/cuckold, bull, hotwife, wife sharing/swap |
+| Sexual requests | delete | nudes maangna, porn bhejo, sexting, "M15 horny" |
 | Dirty English words | delete | pussy, rape, slut, whore, dick, boobs, porn... |
 | Hindi maa-behen gaali | off | madarchod, "teri maa ki ..." (chaho to `/gaali on`) |
-| Phone numbers | warn | "063943 66268 call me", "+91 98765-43210", 9️⃣8️⃣7️⃣... (Indian, Pakistani, Bangladeshi aur +country code wale) |
+| Phone numbers | delete | "063943 66268 call me", "+91 98765-43210", 9️⃣8️⃣7️⃣... (Indian, Pakistani, Bangladeshi aur +country code wale) |
 
 Normal gaali (bc, chutiya, lode, wtf) par bot kuch nahi karta.
+
+**Text par ban nahi:** text wale filters default mein sirf message delete karte hain. Ban sirf porn media par —
+jab NudeNet nudity confirm kare, aur 24 ghante mein 3 baar ho. Chaho to kisi filter ko sakht kar sakte ho: `/promo ban`.
 
 **Har filter alag hai** — ek band karne se baaki chalte rehte hain:
 
@@ -86,7 +89,7 @@ Ya `/automod` panel mein button daba ke: off → delete → warn → mute (24h) 
 | `/unblockpack` | Pack wapas allow |
 | `/packs` | Blocked packs ki list |
 
-**Explicit media strikes:** har explicit sticker/photo hatne par 1 strike; 24 ghante mein 3 strike = ban
+**Explicit media strikes:** sirf tab strike jab NudeNet nudity confirm kare (baaki explicit/gore/drugs media bas delete); 24 ghante mein 3 strike = ban
 (`/settings` → Explicit filter se 2 / 3 / 5 / off). Jis sticker pack se explicit sticker aaye, wo pack
 us group mein apne aap block ho jaata hai; jin packs ke naam mein hi nsfw/porn/hentai/18+ jaisa ho, wo bhi.
 Shirtless ladke jaisi photos ab nahi hatti — male photo mein "breast" detection ke liye bahut zyada confidence chahiye.

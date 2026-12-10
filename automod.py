@@ -15,14 +15,17 @@ STRONG, WEAK = 2, 1
 
 # Category -> (label, default action). Actions: off, delete, warn, mute, ban.
 CATEGORIES = {
-    "promo": ("Promotion & scams", "ban"),
-    "dmbait": ("DM baiting", "ban"),
-    "incest": ("Incest content", "ban"),
-    "cuckold": ("Cuckold content", "ban"),
-    "sexual": ("Sexual requests", "warn"),
+    # Text is only ever deleted by default; bans are reserved for explicit media that
+    # NudeNet confirms (see explicit_strike in bot.py). Admins can still pick harsher
+    # actions per filter (/promo ban, ...).
+    "promo": ("Promotion & scams", "delete"),
+    "dmbait": ("DM baiting", "delete"),
+    "incest": ("Incest content", "delete"),
+    "cuckold": ("Cuckold content", "delete"),
+    "sexual": ("Sexual requests", "delete"),
     "badwords": ("Dirty English words", "delete"),
     "abuse": ("Hindi maa-behen gaali", "off"),
-    "phone": ("Phone numbers", "warn"),
+    "phone": ("Phone numbers", "delete"),
 }
 ACTIONS = ("off", "delete", "warn", "mute", "ban")
 ACTION_RANK = {a: i for i, a in enumerate(ACTIONS)}
