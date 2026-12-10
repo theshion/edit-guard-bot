@@ -60,6 +60,11 @@ STICKER_CLIP = float(os.environ.get("STICKER_CLIP", "0.3"))
 STICKER_SOLO = 0.97  # classifier alone, only when CLIP isn't installed
 MAX_DOWNLOAD = 20_000_000  # bots can't download bigger files
 STRIKE_WINDOW = 24 * 3600
+# Someone who keeps posting explicit or gory media in a short time is spamming, whatever
+# model flagged it: this many removals within MEDIA_SPAM_WINDOW means a ban (0 = off).
+MEDIA_SPAM_LIMIT = int(os.environ.get("MEDIA_SPAM_LIMIT", "4"))
+MEDIA_SPAM_WINDOW = 10 * 60
+MEDIA_SPAM_KINDS = {"nsfw", "gore"}  # the drug detector is too unsure to ban on
 AUTO_MUTE = 24 * 3600
 FLOOD_MUTE = 30 * 60
 DEFAULT_NOTICE_TTL = 60  # my own messages disappear after a minute unless a chat changes it
@@ -826,15 +831,53 @@ def confirmed_nudity(reason: str) -> bool:
     return reason.rsplit(" · ", 1)[-1] == "nudity"
 
 
+_media_removals: dict = {}  # (chat, user) -> deque of removal times
+_media_notices: dict = {}  # (chat, user) -> time of the last "media removed" notice
+
+
+def media_spam(chat_id: int, uid: int, kind: str) -> int:
+    """Count this removal; -> how many the user had in the spam window (0 when not counted)."""
+    if not MEDIA_SPAM_LIMIT or kind not in MEDIA_SPAM_KINDS:
+        return 0
+    now = time.time()
+    if len(_media_removals) > 20000:
+        _media_removals.clear()
+    dq = _media_removals.setdefault((chat_id, uid), deque())
+    dq.append(now)
+    while dq and now - dq[0] > MEDIA_SPAM_WINDOW:
+        dq.popleft()
+    return len(dq)
+
+
+def notice_due(chat_id: int, uid: int) -> bool:
+    """One "media removed" notice a minute per user, so a spammer can't flood the chat with them."""
+    now = time.time()
+    if len(_media_notices) > 20000:
+        _media_notices.clear()
+    if now - _media_notices.get((chat_id, uid), 0) < 60:
+        return False
+    _media_notices[(chat_id, uid)] = now
+    return True
+
+
 async def explicit_strike(msg, context, s, uid: int, verdict, admin: bool = False) -> None:
     """Remove harmful media. Only media NudeNet confirms as nudity gives a strike, and
-    reaching the chat's strike limit (3 by default) within 24h means a ban."""
+    reaching the chat's strike limit (3 by default) within 24h means a ban. Posting
+    MEDIA_SPAM_LIMIT explicit or gory items within 10 minutes is spam and also means a ban."""
     bot, chat_id = context.bot, msg.chat_id
     kind, reason = verdict
     notice = MEDIA_NOTICE.format(mention_of(msg), MEDIA_KINDS[kind])
     limit = s["nsfw_strikes"]
+    if not (msg.sender_chat or admin):
+        recent = media_spam(chat_id, uid, kind)
+        if recent >= MEDIA_SPAM_LIMIT:
+            _media_removals.pop((chat_id, uid), None)
+            db.execute("DELETE FROM strikes WHERE chat_id=? AND user_id=?", (chat_id, uid))
+            await punish(msg, context, uid, "ban", kind,
+                         f"{reason} · {recent} removed posts in {MEDIA_SPAM_WINDOW // 60} min")
+            return
     if msg.sender_chat or not limit or admin or not confirmed_nudity(reason):
-        if await delete(bot, chat_id, msg.message_id):
+        if await delete(bot, chat_id, msg.message_id) and notice_due(chat_id, uid):
             await notify(bot, chat_id, notice)
         log_filter(chat_id, uid, "", kind, reason, "delete")
         return
@@ -2316,7 +2359,7 @@ HELP_SECTIONS = {
         "• <b>Hindi maa-behen gaali</b> — off unless you switch it on\n"
         "• <b>Phone numbers</b> — \"98765 43210 call me\" and similar\n"
         "• <b>Flood control</b> — sticker spam, bursts, copy-paste repeats\n"
-        "• <b>Explicit media</b> — removed; 3 confirmed nude posts in 24h mean a ban\n\n"
+        "• <b>Explicit media</b> — removed; 3 confirmed nude posts in 24h, or 4 explicit/gory posts in 10 min, mean a ban\n\n"
         "/automod — all filters in one panel\n"
         "/promo · /dmbait · /incest · /cuckold · /sexual · /badwords · /gaali · /phone · /antiflood "
         "— each takes <code>on</code> / <code>off</code> (or delete, warn, mute, ban)\n"

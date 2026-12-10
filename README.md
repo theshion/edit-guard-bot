@@ -90,6 +90,8 @@ Ya `/automod` panel mein button daba ke: off → delete → warn → mute (24h) 
 | `/packs` | Blocked packs ki list |
 
 **Explicit media strikes:** sirf tab strike jab NudeNet nudity confirm kare (baaki explicit/gore/drugs media bas delete); 24 ghante mein 3 strike = ban
+
+**Media spam:** koi 10 minute mein 4 explicit ya gore media bheje (kisi bhi model ne pakda ho) to turant ban — ek-do galat delete se kisi aam member par ye nahi lagta. Drugs wala filter isme nahi ginta. Ek user ke liye "media removed" notice minute mein ek hi baar aata hai, taaki spam ke time chat notices se na bhare. `MEDIA_SPAM_LIMIT` env se number badlo (`0` = band).
 (`/settings` → Explicit filter se 2 / 3 / 5 / off). Jis sticker pack se explicit sticker aaye, wo pack
 us group mein apne aap block ho jaata hai; jin packs ke naam mein hi nsfw/porn/hentai/18+ jaisa ho, wo bhi.
 Shirtless ladke jaisi photos ab nahi hatti — male photo mein "breast" detection ke liye bahut zyada confidence chahiye.
@@ -265,6 +267,7 @@ cd ~/edit-guard-bot && read -rsp "Anthropic API key: " K && echo "ANTHROPIC_API_
 | `AI_MAX_ACTION` | `delete` | AI zyada se zyada kya kar sakta hai (`delete` / `warn` / `mute` / `ban`) |
 | `AI_MIN_CONFIDENCE` | `medium` (Claude) / `high` (local) | `high` = sirf pakka ho tab action |
 | `LOCAL_AI_URL` / `LOCAL_AI_MODEL` | — | `./ai-local.sh` khud set karta hai |
+| `MEDIA_SPAM_LIMIT` | `4` | Itne explicit/gore media 10 minute mein = ban (`0` = band) |
 | `STICKER_CLIP` | `0.3` | Sticker tabhi explicit maana jayega jab CLIP bhi itna porn samjhe (anime/cartoon galat pakadne se bachata hai) |
 
 ## Notes
