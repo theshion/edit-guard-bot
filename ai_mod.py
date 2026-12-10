@@ -3,12 +3,12 @@
 The word filters only flag a message for the AI; the AI makes the call (links to other
 chats, phone numbers and child-abuse ads are still removed straight away by the bot).
 
-Two backends:
+Backends:
 - local (LOCAL_AI_URL set): a free open-source model served by llama.cpp on the same
-  server (see ai-local.sh). Reads every text message; skips the least suspicious ones
-  when it falls behind.
-- claude (ANTHROPIC_API_KEY set): Anthropic's API. Only messages that look suspicious
-  are sent (AI_MODE=all sends every one), at most AI_DAILY_LIMIT a day.
+  server (see ai-local.sh). Skips the least suspicious messages when it falls behind.
+- claude (ANTHROPIC_API_KEY set): Anthropic's API, at most AI_DAILY_LIMIT calls a day.
+- both: the free local model reads the messages and Claude double-checks only the ones
+  it wants to remove, so the paid model is asked a few dozen times a day at most.
 
 The model answers with one of the bot's filter categories; the chat's own setting for
 that category (/promo, /dmbait, ...) decides the punishment.
@@ -30,16 +30,21 @@ import automod
 log = logging.getLogger("editguard.ai")
 
 LOCAL_URL = os.environ.get("LOCAL_AI_URL", "").rstrip("/")
-BACKEND = "local" if LOCAL_URL else "claude" if os.environ.get("ANTHROPIC_API_KEY") else ""
-MODEL = (os.environ.get("LOCAL_AI_MODEL", "local model") if BACKEND == "local"
-         else os.environ.get("AI_MODEL", "claude-opus-5-5"))
-# A local model costs nothing per message, so it reads everything by default.
-DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "0" if BACKEND == "local" else "500"))  # 0 = no limit
+LOCAL = bool(LOCAL_URL)
+CLAUDE = bool(os.environ.get("ANTHROPIC_API_KEY"))
+BACKEND = "both" if LOCAL and CLAUDE else "local" if LOCAL else "claude" if CLAUDE else ""
+CLAUDE_MODEL = os.environ.get("AI_MODEL", "claude-opus-5-5")
+MODEL = os.environ.get("LOCAL_AI_MODEL", "local model") if BACKEND == "local" else CLAUDE_MODEL
+# Daily cap on paid calls (local-only: on all calls, where 0 = no limit is the default).
+DAILY_LIMIT = int(os.environ.get(
+    "AI_DAILY_LIMIT", {"local": "0", "both": "150"}.get(BACKEND, "500")))
 # Only messages that look suspicious go to the AI; plain chat is left alone.
 MODE = os.environ.get("AI_MODE", "suspicious")
 # The AI never bans or mutes on its own: by default it can only delete the message.
 MAX_ACTION = os.environ.get("AI_MAX_ACTION", "delete")
-# Small local models guess more often, so by default they only act when sure.
+# Small local models guess more often, so by default they only act when sure. With both
+# backends Claude has the last word, and a local verdict alone (Claude unreachable or
+# out of budget) still has to be sure.
 MIN_CONFIDENCE = os.environ.get("AI_MIN_CONFIDENCE", "high" if BACKEND == "local" else "medium")
 LOCAL_PARALLEL = int(os.environ.get("LOCAL_AI_PARALLEL", "2"))  # match llama-server --parallel
 MAX_WAIT = 60  # seconds a message may wait for the local model before it is skipped
@@ -147,6 +152,7 @@ class Verdict:
     category: str  # one of LABELS
     confidence: str
     reason: str
+    source: str = ""  # "local" or "claude"
 
     def hit(self, text: str = None):
         """-> automod.Hit for the filters, or None when nothing should happen.
@@ -155,7 +161,8 @@ class Verdict:
         """
         if self.category == "none" or self.confidence == "low":
             return None
-        if MIN_CONFIDENCE == "high" and self.confidence != "high":
+        unconfirmed = BACKEND == "both" and self.source == "local"
+        if (MIN_CONFIDENCE == "high" or unconfirmed) and self.confidence != "high":
             return None
         if text is not None and not has_evidence(self.category, text):
             return None
@@ -168,7 +175,8 @@ class Verdict:
 
 _client = None
 _http = None
-_sem = asyncio.Semaphore(LOCAL_PARALLEL if BACKEND == "local" else 8)
+_sem = asyncio.Semaphore(LOCAL_PARALLEL if LOCAL else 8)
+_claude_sem = asyncio.Semaphore(8)
 _pending = 0  # messages waiting for or inside the model
 _cache: "OrderedDict[str, Verdict]" = OrderedDict()
 _day, _used = "", 0
@@ -193,12 +201,12 @@ def worth_checking(text: str) -> bool:
     t = automod.normalize(text)
     if len(t) < 6 or t.startswith("/"):
         return False
-    busy = BACKEND == "local" and _pending >= LOCAL_PARALLEL * 6
+    busy = LOCAL and _pending >= LOCAL_PARALLEL * 6
     if MODE == "all" and not busy:
         return True
     # In a rush the local model keeps up with the suspicious messages only, and when
     # it is far behind it skips everything until it catches up.
-    if BACKEND == "local" and _pending >= LOCAL_PARALLEL * 20:
+    if LOCAL and _pending >= LOCAL_PARALLEL * 20:
         return False
     return looks_suspicious(text)
 
@@ -227,36 +235,66 @@ def _prompt(text: str, sender: str, replied: str) -> str:
     return "\n".join(parts)
 
 
-async def judge(text: str, sender: str = "", replied: str = ""):
-    """-> Verdict, or None when the AI is off, busy, over its daily limit, or failed."""
+def _parse(raw, source: str):
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+        verdict = Verdict(data["category"], data["confidence"], str(data.get("reason", ""))[:200], source)
+    except (ValueError, KeyError, TypeError):
+        log.warning("AI moderation: unreadable answer %r", raw[:200])
+        return None
+    if verdict.category not in LABELS or verdict.confidence not in ("high", "medium", "low"):
+        return None
+    return verdict
+
+
+async def _local_verdict(prompt: str):
     global _pending
-    if not enabled() or not text.strip():
+    if BACKEND == "local" and not _take_budget():
         return None
-    key = automod.normalize(text)
-    if key in _cache:
-        _cache.move_to_end(key)
-        return _cache[key]
-    if not _take_budget():
-        return None
-    prompt = _prompt(text, sender, replied)
     _pending += 1
     queued = time.monotonic()
     try:
         async with _sem:
             if time.monotonic() - queued > MAX_WAIT:
                 return None  # the conversation has moved on; don't act on stale messages
-            raw = await (_ask_local(prompt) if BACKEND == "local" else _ask_claude(prompt))
+            raw = await _ask_local(prompt)
     finally:
         _pending -= 1
-    if raw is None:
+    return _parse(raw, "local")
+
+
+async def _claude_verdict(prompt: str):
+    if not _take_budget():
         return None
-    try:
-        data = json.loads(raw)
-        verdict = Verdict(data["category"], data["confidence"], str(data.get("reason", ""))[:200])
-    except (ValueError, KeyError, TypeError):
-        log.warning("AI moderation: unreadable answer %r", raw[:200])
+    async with _claude_sem:
+        raw = await _ask_claude(prompt)
+    return _parse(raw, "claude")
+
+
+def _wants_action(verdict, text: str) -> bool:
+    """Would the local model remove this? Then it's worth Claude's second opinion."""
+    return (verdict.category != "none" and verdict.confidence != "low"
+            and has_evidence(verdict.category, text))
+
+
+async def judge(text: str, sender: str = "", replied: str = ""):
+    """-> Verdict, or None when the AI is off, busy, over its daily limit, or failed."""
+    if not enabled() or not text.strip():
         return None
-    if verdict.category not in LABELS or verdict.confidence not in ("high", "medium", "low"):
+    key = automod.normalize(text)
+    if key in _cache:
+        _cache.move_to_end(key)
+        return _cache[key]
+    prompt = _prompt(text, sender, replied)
+    if LOCAL:
+        verdict = await _local_verdict(prompt)
+        if verdict and BACKEND == "both" and _wants_action(verdict, text):
+            verdict = await _claude_verdict(prompt) or verdict
+    else:
+        verdict = await _claude_verdict(prompt)
+    if verdict is None:
         return None
     _cache[key] = verdict
     if len(_cache) > 2000:
@@ -269,11 +307,11 @@ async def _ask_claude(prompt: str):
     if _client is None:
         _client = anthropic.AsyncAnthropic(timeout=30.0, max_retries=1)
     extra = {}
-    if MODEL in FALLBACK_MODELS:
+    if CLAUDE_MODEL in FALLBACK_MODELS:
         extra = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
     try:
         response = await _client.beta.messages.create(
-            model=MODEL,
+            model=CLAUDE_MODEL,
             max_tokens=4000,
             system=[{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": prompt}],

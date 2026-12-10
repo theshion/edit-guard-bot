@@ -246,8 +246,26 @@ phir VPS par (key chat mein kabhi mat bhejo, sirf terminal mein):
 cd ~/edit-guard-bot && read -rsp "Anthropic API key: " K && echo "ANTHROPIC_API_KEY=$K" >> .env && unset K && chmod 600 .env && echo && ./update.sh
 ```
 
-**Kharcha:** default model `claude-opus-5-5` (~$0.01 ek check), `AI_DAILY_LIMIT=500` → zyada se zyada
-~$5/din. Sasta chahiye to `.env` mein `AI_MODEL=claude-haiku-5-5` (~40x sasta, thoda kam samajhdar).
+**Kharcha (sirf Claude):** default model `claude-opus-5-5` (~$0.005 ek check), `AI_DAILY_LIMIT=500` →
+zyada se zyada ~$2.5/din. Sasta chahiye to `.env` mein `AI_MODEL=claude-haiku-5-5` (~40x sasta, thoda kam samajhdar).
+
+### Sabse accha + sasta: local + Claude saath mein
+
+`./ai-local.sh` **aur** Claude key dono set ho to bot apne aap dono milake chalata hai:
+
+1. Free local model saare suspicious messages padhta hai.
+2. Jo message wo delete karna chahe (aur usme us category ke shabd hon), sirf wahi Claude Opus 5.5 ko
+   "second opinion" ke liye jaata hai. Claude "none" bole to kuch nahi hota.
+3. Claude na mile (credit khatam, daily limit, internet issue) to local model ka faisla chalta hai,
+   lekin sirf tab jab wo pakka ("high") ho.
+
+Isse Claude din mein sirf kuch dozen baar puchha jaata hai (~$0.005 ek baar) → aam taur par $0.1–0.5/din.
+`AI_DAILY_LIMIT` (default yahan `150`) se zyada kabhi nahi → zyada se zyada ~$0.75/din.
+Sirf wahi messages Anthropic ko jaate hain jinhe local model delete karna chahta hai.
+
+**Ek baar ka budget:** Console mein credit ek baar kharido (jaise $50) aur **auto-reload band rakho** —
+credit khatam hote hi Claude ruk jaata hai, bot local model se chalta rehta hai, aur kabhi apne aap
+paisa nahi katega.
 
 ## Environment variables
 
@@ -262,7 +280,7 @@ cd ~/edit-guard-bot && read -rsp "Anthropic API key: " K && echo "ANTHROPIC_API_
 | `CLIP_GORE_SIM` / `CLIP_DRUGS_SIM` | `0.30` / `0.28` | Photo description se kitni milni chahiye (zyada = kam strict) |
 | `ANTHROPIC_API_KEY` | — | AI moderation ke liye (na ho to AI band) |
 | `AI_MODEL` | `claude-opus-5-5` | AI model (`claude-haiku-5-5` = sasta) |
-| `AI_DAILY_LIMIT` | `500` (Claude) / no limit (local) | Din mein zyada se zyada kitne AI checks (kharcha limit) |
+| `AI_DAILY_LIMIT` | `500` (Claude) / `150` (local + Claude) / no limit (local) | Din mein zyada se zyada kitne Claude checks (kharcha limit) |
 | `AI_MODE` | `suspicious` | `all` = har text message AI ko |
 | `AI_MAX_ACTION` | `delete` | AI zyada se zyada kya kar sakta hai (`delete` / `warn` / `mute` / `ban`) |
 | `AI_MIN_CONFIDENCE` | `medium` (Claude) / `high` (local) | `high` = sirf pakka ho tab action |

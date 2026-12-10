@@ -1969,7 +1969,8 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply(
         msg,
         f"<b>AI moderation is {state}.</b>\n"
-        f"Checks today: {used}{f'/{limit}' if limit else ''} · waiting now: {waiting}\n"
+        f"{'Second opinions' if ai_mod.BACKEND == 'both' else 'Checks'} today: "
+        f"{used}{f'/{limit}' if limit else ''} · waiting now: {waiting}\n"
         "It reads suspicious messages and decides. Word filters only flag a message for it; "
         "links to other chats, phone numbers and child-abuse ads are removed straight away. "
         "It only ever deletes, and it leaves gaali alone. "
