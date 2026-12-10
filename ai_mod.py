@@ -1,9 +1,14 @@
-"""Optional AI moderation: Claude reads messages the regex filters let through.
+"""Optional AI moderation: an AI model reads messages the regex filters let through.
 
-Switched on by setting ANTHROPIC_API_KEY. Only messages that look suspicious are sent
-(AI_MODE=all sends every text message), at most AI_DAILY_LIMIT a day, so costs stay
-bounded. Claude answers with one of the bot's filter categories; the chat's own
-setting for that category (/promo, /dmbait, ...) decides the punishment.
+Two backends:
+- local (LOCAL_AI_URL set): a free open-source model served by llama.cpp on the same
+  server (see ai-local.sh). Reads every text message; skips the least suspicious ones
+  when it falls behind.
+- claude (ANTHROPIC_API_KEY set): Anthropic's API. Only messages that look suspicious
+  are sent (AI_MODE=all sends every one), at most AI_DAILY_LIMIT a day.
+
+The model answers with one of the bot's filter categories; the chat's own setting for
+that category (/promo, /dmbait, ...) decides the punishment.
 """
 import asyncio
 import json
@@ -15,14 +20,23 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 import anthropic
+import httpx
 
 import automod
 
 log = logging.getLogger("editguard.ai")
 
-MODEL = os.environ.get("AI_MODEL", "claude-opus-5-5")
-DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "500"))
-MODE = os.environ.get("AI_MODE", "suspicious")  # "suspicious" or "all"
+LOCAL_URL = os.environ.get("LOCAL_AI_URL", "").rstrip("/")
+BACKEND = "local" if LOCAL_URL else "claude" if os.environ.get("ANTHROPIC_API_KEY") else ""
+MODEL = (os.environ.get("LOCAL_AI_MODEL", "local model") if BACKEND == "local"
+         else os.environ.get("AI_MODEL", "claude-opus-5-5"))
+# A local model costs nothing per message, so it reads everything by default.
+DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "0" if BACKEND == "local" else "500"))  # 0 = no limit
+MODE = os.environ.get("AI_MODE", "all" if BACKEND == "local" else "suspicious")
+# Small local models guess more often, so by default they only act when sure.
+MIN_CONFIDENCE = os.environ.get("AI_MIN_CONFIDENCE", "high" if BACKEND == "local" else "medium")
+LOCAL_PARALLEL = int(os.environ.get("LOCAL_AI_PARALLEL", "2"))  # match llama-server --parallel
+MAX_WAIT = 60  # seconds a message may wait for the local model before it is skipped
 # Models that can hand a declined request to another model inside the same call.
 FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "claude-fable-5-1",
                    "claude-sonnet-5-5"}
@@ -86,6 +100,8 @@ class Verdict:
         """-> automod.Hit for the filters, or None when nothing should happen."""
         if self.category == "none" or self.confidence == "low":
             return None
+        if MIN_CONFIDENCE == "high" and self.confidence != "high":
+            return None
         cat = "promo" if self.category == ABUSE else self.category
         if cat not in automod.CATEGORIES:
             return None
@@ -94,28 +110,40 @@ class Verdict:
 
 
 _client = None
-_sem = asyncio.Semaphore(8)
+_http = None
+_sem = asyncio.Semaphore(LOCAL_PARALLEL if BACKEND == "local" else 8)
+_pending = 0  # messages waiting for or inside the model
 _cache: "OrderedDict[str, Verdict]" = OrderedDict()
 _day, _used = "", 0
 
 
 def enabled() -> bool:
-    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+    return bool(BACKEND)
 
 
 def usage() -> tuple:
-    """-> (calls used today, daily limit)."""
+    """-> (calls used today, daily limit or 0 for none, messages waiting)."""
     used = _used if _day == time.strftime("%Y-%m-%d", time.gmtime()) else 0
-    return min(used, DAILY_LIMIT), DAILY_LIMIT
+    return (min(used, DAILY_LIMIT) if DAILY_LIMIT else used), DAILY_LIMIT, _pending
+
+
+def looks_suspicious(text: str) -> bool:
+    t = automod.normalize(text)
+    return bool(SUSPECT.search(t) or len(_DISGUISED.findall(automod.base_text(text))) >= 2)
 
 
 def worth_checking(text: str) -> bool:
     t = automod.normalize(text)
     if len(t) < 6 or t.startswith("/"):
         return False
-    if MODE == "all":
+    busy = BACKEND == "local" and _pending >= LOCAL_PARALLEL * 6
+    if MODE == "all" and not busy:
         return True
-    return bool(SUSPECT.search(t) or len(_DISGUISED.findall(automod.base_text(text))) >= 2)
+    # In a rush the local model keeps up with the suspicious messages only, and when
+    # it is far behind it skips everything until it catches up.
+    if BACKEND == "local" and _pending >= LOCAL_PARALLEL * 20:
+        return False
+    return looks_suspicious(text)
 
 
 def _take_budget() -> bool:
@@ -123,7 +151,7 @@ def _take_budget() -> bool:
     today = time.strftime("%Y-%m-%d", time.gmtime())
     if today != _day:
         _day, _used = today, 0
-    if _used >= DAILY_LIMIT:
+    if DAILY_LIMIT and _used >= DAILY_LIMIT:
         if _used == DAILY_LIMIT:
             log.warning("AI daily limit (%d) reached - AI checks paused until tomorrow (UTC)", DAILY_LIMIT)
             _used += 1
@@ -143,8 +171,8 @@ def _prompt(text: str, sender: str, replied: str) -> str:
 
 
 async def judge(text: str, sender: str = "", replied: str = ""):
-    """-> Verdict, or None when the AI is off, over its daily limit, or failed."""
-    global _client
+    """-> Verdict, or None when the AI is off, busy, over its daily limit, or failed."""
+    global _pending
     if not enabled() or not text.strip():
         return None
     key = automod.normalize(text)
@@ -153,46 +181,85 @@ async def judge(text: str, sender: str = "", replied: str = ""):
         return _cache[key]
     if not _take_budget():
         return None
-    if _client is None:
-        _client = anthropic.AsyncAnthropic(timeout=30.0, max_retries=1)
-    extra = {}
-    if MODEL in FALLBACK_MODELS:
-        extra = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
-    async with _sem:
-        try:
-            response = await _client.beta.messages.create(
-                model=MODEL,
-                max_tokens=4000,
-                system=[{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}],
-                messages=[{"role": "user", "content": _prompt(text, sender, replied)}],
-                output_config={"effort": "low", "format": {"type": "json_schema", "schema": SCHEMA}},
-                **extra,
-            )
-        except anthropic.AuthenticationError:
-            log.error("AI moderation: the ANTHROPIC_API_KEY was rejected")
-            return None
-        except anthropic.RateLimitError:
-            log.warning("AI moderation: rate limited, message skipped")
-            return None
-        except anthropic.APIStatusError as e:
-            log.warning("AI moderation: API error %s: %s", e.status_code, e.message)
-            return None
-        except anthropic.APIConnectionError as e:
-            log.warning("AI moderation: connection failed: %s", e)
-            return None
-    if response.stop_reason == "refusal":
-        log.info("AI moderation: model declined to judge a message")
+    prompt = _prompt(text, sender, replied)
+    _pending += 1
+    queued = time.monotonic()
+    try:
+        async with _sem:
+            if time.monotonic() - queued > MAX_WAIT:
+                return None  # the conversation has moved on; don't act on stale messages
+            raw = await (_ask_local(prompt) if BACKEND == "local" else _ask_claude(prompt))
+    finally:
+        _pending -= 1
+    if raw is None:
         return None
-    raw = next((b.text for b in response.content if b.type == "text"), "")
     try:
         data = json.loads(raw)
-        verdict = Verdict(data["category"], data["confidence"], data.get("reason", "")[:200])
+        verdict = Verdict(data["category"], data["confidence"], str(data.get("reason", ""))[:200])
     except (ValueError, KeyError, TypeError):
         log.warning("AI moderation: unreadable answer %r", raw[:200])
         return None
-    if verdict.category not in LABELS:
+    if verdict.category not in LABELS or verdict.confidence not in ("high", "medium", "low"):
         return None
     _cache[key] = verdict
     if len(_cache) > 2000:
         _cache.popitem(last=False)
     return verdict
+
+
+async def _ask_claude(prompt: str):
+    global _client
+    if _client is None:
+        _client = anthropic.AsyncAnthropic(timeout=30.0, max_retries=1)
+    extra = {}
+    if MODEL in FALLBACK_MODELS:
+        extra = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
+    try:
+        response = await _client.beta.messages.create(
+            model=MODEL,
+            max_tokens=4000,
+            system=[{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}],
+            messages=[{"role": "user", "content": prompt}],
+            output_config={"effort": "low", "format": {"type": "json_schema", "schema": SCHEMA}},
+            **extra,
+        )
+    except anthropic.AuthenticationError:
+        log.error("AI moderation: the ANTHROPIC_API_KEY was rejected")
+        return None
+    except anthropic.RateLimitError:
+        log.warning("AI moderation: rate limited, message skipped")
+        return None
+    except anthropic.APIStatusError as e:
+        log.warning("AI moderation: API error %s: %s", e.status_code, e.message)
+        return None
+    except anthropic.APIConnectionError as e:
+        log.warning("AI moderation: connection failed: %s", e)
+        return None
+    if response.stop_reason == "refusal":
+        log.info("AI moderation: model declined to judge a message")
+        return None
+    return next((b.text for b in response.content if b.type == "text"), "")
+
+
+async def _ask_local(prompt: str):
+    """llama.cpp server (OpenAI-compatible); the JSON schema constrains the answer."""
+    global _http
+    if _http is None:
+        _http = httpx.AsyncClient(base_url=LOCAL_URL, timeout=httpx.Timeout(45.0, connect=5.0))
+    body = {
+        "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
+        "temperature": 0,
+        "max_tokens": 120,
+        "response_format": {"type": "json_schema", "json_schema": {"name": "verdict", "schema": SCHEMA}},
+        "chat_template_kwargs": {"enable_thinking": False},
+        "cache_prompt": True,  # the system prompt is processed once and reused
+    }
+    try:
+        r = await _http.post("/v1/chat/completions", json=body)
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]["content"]
+    except httpx.HTTPError as e:
+        log.warning("AI moderation: local model unavailable: %s", e)
+    except (ValueError, KeyError, IndexError, TypeError) as e:
+        log.warning("AI moderation: odd answer from local model: %s", e)
+    return None

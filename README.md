@@ -179,6 +179,33 @@ Sab kuch server par hi chalta hai — koi API key nahi, koi photo bahar nahi jaa
 
 ## AI moderation (optional)
 
+Do tarike hain — **free local model** (apne server par) ya **Claude API** (paid, zyada samajhdar).
+Dono ho to local wala chalega.
+
+### Free: apne server par open-source model
+
+Koi API key nahi, koi per-message kharcha nahi — model [llama.cpp](https://github.com/ggml-org/llama.cpp)
+ke official server image mein, alag container mein chalta hai. **Har text message** padhta hai.
+
+```bash
+cd ~/edit-guard-bot && ./ai-local.sh
+```
+
+| Command | Model | Download | RAM | Speed (4 core CPU, andaza) |
+| --- | --- | --- | --- | --- |
+| `./ai-local.sh` | Qwen3.5 2B | 1.3 GB | ~2 GB | ~1–3 s / message |
+| `./ai-local.sh smart` | Qwen3.5 4B | 2.7 GB | ~3.5 GB | ~3–6 s / message |
+| `./ai-local.sh gemma` | Gemma 4 E2B (Google) | 3.1 GB | ~3.5 GB | ~2–4 s / message |
+| `./ai-local.sh off` | band | | | |
+
+- Chhote models galti zyada karte hain, isliye local AI **sirf pakka ho tab** action leta hai.
+- Bahut messages aa jaaye to pehle normal baatein chhodta hai (suspicious wale padhta rehta hai);
+  60 second se purana message skip.
+- GPU ho to llama.cpp ka CUDA image use ho sakta hai — 10x+ tez.
+- Models exact version + checksum se download hote hain (`llm-models/` folder).
+
+### Paid: Claude API
+
 Regex filters sirf wahi pakadte hain jo pehle se likha hai. AI naye tarike bhi samajhta hai —
 `c!!p r;;p`, ghuma-phira ke likha promotion, "frndship karogi?" jaisa girl hunting.
 
@@ -215,8 +242,10 @@ cd ~/edit-guard-bot && read -rsp "Anthropic API key: " K && echo "ANTHROPIC_API_
 | `CLIP_GORE_SIM` / `CLIP_DRUGS_SIM` | `0.30` / `0.28` | Photo description se kitni milni chahiye (zyada = kam strict) |
 | `ANTHROPIC_API_KEY` | — | AI moderation ke liye (na ho to AI band) |
 | `AI_MODEL` | `claude-opus-5-5` | AI model (`claude-haiku-5-5` = sasta) |
-| `AI_DAILY_LIMIT` | `500` | Din mein zyada se zyada kitne AI checks (kharcha limit) |
-| `AI_MODE` | `suspicious` | `all` = har text message AI ko (bahut mehenga) |
+| `AI_DAILY_LIMIT` | `500` (Claude) / no limit (local) | Din mein zyada se zyada kitne AI checks (kharcha limit) |
+| `AI_MODE` | `suspicious` (Claude) / `all` (local) | `all` = har text message AI ko |
+| `AI_MIN_CONFIDENCE` | `medium` (Claude) / `high` (local) | `high` = sirf pakka ho tab action |
+| `LOCAL_AI_URL` / `LOCAL_AI_MODEL` | — | `./ai-local.sh` khud set karta hai |
 | `STICKER_CLIP` | `0.3` | Sticker tabhi explicit maana jayega jab CLIP bhi itna porn samjhe (anime/cartoon galat pakadne se bachata hai) |
 
 ## Notes

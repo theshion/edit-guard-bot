@@ -1847,15 +1847,18 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not ai_mod.enabled():
         return await reply(
             msg,
-            "<b>AI moderation isn't set up.</b>\nThe bot owner has to add an Anthropic API key "
-            "on the server (see the README), then it works here automatically.",
+            "<b>AI moderation isn't set up.</b>\nThe bot owner has to start the free local model "
+            "(<code>./ai-local.sh</code>) or add an Anthropic API key on the server (see the README).",
         )
-    used, limit = ai_mod.usage()
+    used, limit, waiting = ai_mod.usage()
     state = _state(settings(msg.chat_id)["ai"])
+    where = "free, on this server" if ai_mod.BACKEND == "local" else "Anthropic API"
+    reads = "every message" if ai_mod.MODE == "all" else "suspicious messages"
     await reply(
         msg,
         f"<b>AI moderation is {state}.</b>\n"
-        f"Model: <code>{html.escape(ai_mod.MODEL)}</code> · checks today: {used}/{limit}\n"
+        f"Model: <code>{html.escape(ai_mod.MODEL)}</code> ({where}) · reads {reads}\n"
+        f"Checks today: {used}{f'/{limit}' if limit else ''} · waiting now: {waiting}\n"
         "It reads messages the normal filters let through and acts using the same settings "
         "(/promo, /dmbait, ...). Switch with <code>/ai on</code> or <code>/ai off</code>.",
     )
