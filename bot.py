@@ -644,11 +644,13 @@ async def ai_review(msg, context, s, uid: int, reported: bool = False) -> bool:
     """Ask the AI about a message the regex filters let through. True when it acted.
 
     Reported messages skip the "looks suspicious" pre-check. The chat's setting for the
-    category the AI picks decides the punishment; abuse material is always a ban.
+    category the AI picks decides the punishment, capped at AI_MAX_ACTION (delete by
+    default): the AI never bans or mutes anyone by itself.
     """
     if not ai_mod.enabled() or not s["ai"]:
         return False
-    text = message_text(msg)
+    # Only what the person actually wrote - never file names (a GIF called "...mp4").
+    text = "\n".join(t for t in (msg.text, msg.caption) if t)
     if not text or not (reported or ai_mod.worth_checking(text)):
         return False
     actions = filter_actions(s)
@@ -663,9 +665,14 @@ async def ai_review(msg, context, s, uid: int, reported: bool = False) -> bool:
     action, hit = automod.resolve([hit], actions)
     if not action:
         return False
-    if verdict.category == ai_mod.ABUSE:
-        action = "ban"
+    action = _ai_cap(action)
     return await punish(msg, context, uid, action, hit.category, hit.rule, text)
+
+
+def _ai_cap(action: str) -> str:
+    """The AI may not punish harder than AI_MAX_ACTION (delete unless the owner changes it)."""
+    cap = ai_mod.MAX_ACTION if ai_mod.MAX_ACTION in automod.ACTION_RANK else "delete"
+    return action if automod.ACTION_RANK[action] <= automod.ACTION_RANK[cap] else cap
 
 
 async def _ai_background(msg, context, s, uid: int) -> None:
@@ -1915,8 +1922,8 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
             hit = v.hit()
             if hit:
                 action, _ = automod.resolve([hit], actions)
-                if action and v.category == ai_mod.ABUSE:
-                    action = "ban"
+                if action:
+                    action = _ai_cap(action)
     verdict = ACTION_LABEL[action] if action else "No action"
     lines.append(f"\nResult: <b>{verdict}</b>")
     await reply(msg, "\n".join(lines))

@@ -32,7 +32,10 @@ MODEL = (os.environ.get("LOCAL_AI_MODEL", "local model") if BACKEND == "local"
          else os.environ.get("AI_MODEL", "claude-opus-5-5"))
 # A local model costs nothing per message, so it reads everything by default.
 DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "0" if BACKEND == "local" else "500"))  # 0 = no limit
-MODE = os.environ.get("AI_MODE", "all" if BACKEND == "local" else "suspicious")
+# Only messages that look suspicious go to the AI; plain chat is left alone.
+MODE = os.environ.get("AI_MODE", "suspicious")
+# The AI never bans or mutes on its own: by default it can only delete the message.
+MAX_ACTION = os.environ.get("AI_MAX_ACTION", "delete")
 # Small local models guess more often, so by default they only act when sure.
 MIN_CONFIDENCE = os.environ.get("AI_MIN_CONFIDENCE", "high" if BACKEND == "local" else "medium")
 LOCAL_PARALLEL = int(os.environ.get("LOCAL_AI_PARALLEL", "2"))  # match llama-server --parallel
@@ -41,8 +44,7 @@ MAX_WAIT = 60  # seconds a message may wait for the local model before it is ski
 FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "claude-fable-5-1",
                    "claude-sonnet-5-5"}
 
-# The AI's labels: the bot's own filter categories plus abuse material, which is
-# always answered with a ban (unless the promotion filter is off).
+# The AI's labels: the bot's own filter categories plus abuse material (counted as promotion).
 ABUSE = "abuse_material"
 LABELS = [*automod.CATEGORIES, ABUSE, "none"]
 
@@ -59,6 +61,11 @@ Categories:
 - abuse: Hindi maa-behen gaali aimed at someone's mother or sister (madarchod, "teri maa ki ...").
 - phone: sharing a phone number.
 - none: everything else — normal chat, jokes, memes, mild swearing (bc, chutiya, lode, wtf), friendly flirting with nothing sexual, questions, complaints about bans.
+
+Common mistakes to avoid:
+- Insults and gaali ("apne baap ko bol", "rendi bot", "lund bot", "bsdk") are "none", unless it is maa-behen gaali ("abuse"). Mentioning a father, mother or sister is NOT incest unless the message is sexual about them.
+- Words like "video", "mp4", "gif", "meme", "sticker" or a file name are "none". Only call something abuse_material when it clearly offers, sells or asks for sexual content involving minors.
+- Pick a category only when the message itself clearly does what the category describes. If it is a joke, sarcasm, a complaint, or you would need to guess, answer "none".
 
 Confidence: "high" when the message clearly breaks the rule, "medium" when it most likely does, "low" when you are unsure. Most messages are harmless: when in doubt, answer "none".
 
