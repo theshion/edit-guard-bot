@@ -39,7 +39,7 @@ class Hit:
 _ZERO_WIDTH = re.compile("[​-‏⁠-⁤﻿­]")
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "$": "s", "@": "a"})
 _SPACED = re.compile(r"\b(?:[a-z][ .\-_*]){2,}[a-z]\b")
-_INNER_JUNK = re.compile(r"(?<=[a-z])[*.\-_'`~|]+(?=[a-z])")
+_INNER_JUNK = re.compile(r"(?<=[a-z])[*.\-_'`~|!;]+(?=[a-z])")
 _REPEAT = re.compile(r"(.)\1{2,}")
 
 
@@ -161,6 +161,8 @@ RULES = _compile([
     ("promo", STRONG, "adult content", r"\b(?:18\s?\+|18\s?plus|adult|nsfw|xxx|desi|mms|leak(?:ed)?|private|nude|nangi|hot|sexy)\s?(?:content|contant|conten|kontent|contents|videos?|vids?|vdo|vdos|clips?|collection|pics?|photos?|material|stuff|links?|mms)\s?(?:available|avl|avlbl|availabl\w*|for\s?sale|sale|sell\w*|dm|pm|lmk|cheap|milega|milenge|lelo|le\s?lo|chahiye\s?(?:to|toh)|wanted|h|hai|he)\b|\b18\s?\+\s?(?:group|gc|grp|channel|link|links|content|contant|videos?|vids?|stuff|collection)\b|\b(?:sell|selling|bech\w*)\b.{0,20}\b(?:nudes?|videos?|vids?|pics?|content|mms)\b"),
     ("promo", STRONG, "adult service", r"\b(?:show|session|service|services|vc|video\s?call)\s?(?:available|avl)\b|\bpaid\s?(?:vc|video\s?call|show|chat)\b|\b(?:tango|onlyfans|stripchat|chaturbate|livejasmin|of)\s?(?:link|id|account|subscribe|sub)\b|\b(?:subscribe|join|follow)\s(?:my\s)?(?:onlyfans|tango|stripchat)\b"),
     ("promo", STRONG, "child abuse material", r"\b(?:child|chld|cp|kids?|underage|minor|rape|rap|teen)\w*\b.{0,25}\b(?:porn\w*|pon|prn|mms|xxx|nude\w*)|\b(?:porn\w*|pon|prn|mms|xxx)\b.{0,25}\b(?:child|chld|cp|underage|minor|rape)\b|\b(?:child|chld|cp|underage|minor|rape)\w*\b.{0,25}\b(?:vid\w*|video\w*|collection|content|link)\b.{0,30}\b(?:dm|pm|sale|buy|price|available|link|join)\b"),
+    ("promo", STRONG, "abuse material", r"\b(?:buy|sell\w*|bech\w*|kharid\w*|want|wants|chahiye|available|avl|dm|price)\b.{0,30}\b(?:cp|c\s?p|child\w*|kids?|minor\w*|underage|rape\w*|rp|r\s?p)\b.{0,20}\b(?:vid\w*|video\w*|vdo\w*|mms|content|collection|clips?|links?|pics?)\b"),
+    ("promo", STRONG, "selling accounts", r"\b(?:buy|sell\w*|bech\w*|kharid\w*)\b.{0,25}\b(?:telegram|tg|insta\w*|ig|whatsapp|wp|fb|facebook|gmail|discord|snap\w*)\s?(?:accs?|accounts?|ids?)\b"),
     ("promo", WEAK, "adult platform", r"\b(?:tango|onlyfans|stripchat|chaturbate|livejasmin)\b|\bfree\s?premium\b"),
     ("promo", STRONG, "contact me privately", r"\b(?:contact|text|message|msg|dm|ping)\s(?:me\s)?(?:privately|in\s?private|for\s?(?:more|details|info|price|rate|rates|deal))\b|\bfor\s?more\s?(?:info|details)\b.*\b(?:contact|dm|pm|msg|message|text)\b"),
     ("promo", STRONG, "message me for profit", r"\b(?:message|msg|text|dm)\s?(?:kro|karo|kr|me)\b.*\bfayd\w*|\bfayd\w*\b.*\b(?:message|msg|text|dm)\s?(?:kro|karo|kr)\b"),

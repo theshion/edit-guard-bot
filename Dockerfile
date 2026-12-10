@@ -8,7 +8,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Download the screening models once, at build time (kept in the image)
 COPY vision.py fetch_models.py ./
 RUN python fetch_models.py
-COPY bot.py automod.py ./
+COPY bot.py automod.py ai_mod.py ./
 ENV DB_PATH=/data/bot.db
 VOLUME /data
 CMD ["python", "bot.py"]

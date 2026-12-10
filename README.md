@@ -162,7 +162,7 @@ Naya code aane par update:
 
 ## Media detection kaise kaam karta hai
 
-Sab kuch server par hi chalta hai — koi API key nahi, koi photo bahar nahi jaati.
+Sab kuch server par hi chalta hai — koi API key nahi, koi photo bahar nahi jaati (AI moderation sirf text dekhta hai).
 
 | Model | Kya pakadta hai |
 | --- | --- |
@@ -177,6 +177,31 @@ Sab kuch server par hi chalta hai — koi API key nahi, koi photo bahar nahi jaa
 - Galat delete ho raha ho ya kuch chhoot raha ho to us media par `/scan` karo aur score dekho, phir neeche wale variables se limit badlo.
 - Models `docker build` ke time download hote hain (`fetch_models.py`), checksum se verify hote hain; pehli baar `./update.sh` thoda time lega.
 
+## AI moderation (optional)
+
+Regex filters sirf wahi pakadte hain jo pehle se likha hai. AI naye tarike bhi samajhta hai —
+`c!!p r;;p`, ghuma-phira ke likha promotion, "frndship karogi?" jaisa girl hunting.
+
+- **Kaise chalta hai:** normal filters ke baad, jo message "suspicious" lagta hai (buy/sell, dm, girl,
+  video, link, number, @username, `c!!p` jaise chhupe shabd...) wo [Claude](https://www.anthropic.com)
+  ko jaata hai. Claude batata hai kaunsi category hai (promo, dmbait, sexual...) — saza group ki usi
+  category ki setting se milti hai (`/promo ban`, `/dmbait warn`...). Bacchon wala abuse material hamesha ban.
+- **Pakka ho tab hi:** "high" confidence = poori saza, "medium" = sirf warn, "low" = kuch nahi.
+- **Speed:** AI background mein chalta hai, baaki bot slow nahi hota. Ek message ~1–3 second.
+- **`/report`** wale message bhi AI dekhta hai (suspicious na lage tab bhi). **`/check text`** AI ki raay bhi dikhata hai.
+- **`/ai on` / `/ai off`** — group mein band/chalu; `/ai` se aaj ke checks dikhte hain.
+- **Privacy:** suspicious messages ka text, bhejne wale ka naam aur reply wala text Anthropic ke API par jaata hai.
+
+**Chalu karna:** [console.anthropic.com](https://console.anthropic.com) par API key banao (credit chahiye),
+phir VPS par (key chat mein kabhi mat bhejo, sirf terminal mein):
+
+```bash
+cd ~/edit-guard-bot && read -rsp "Anthropic API key: " K && echo "ANTHROPIC_API_KEY=$K" >> .env && unset K && chmod 600 .env && echo && ./update.sh
+```
+
+**Kharcha:** default model `claude-opus-5-5` (~$0.01 ek check), `AI_DAILY_LIMIT=500` → zyada se zyada
+~$5/din. Sasta chahiye to `.env` mein `AI_MODEL=claude-haiku-5-5` (~40x sasta, thoda kam samajhdar).
+
 ## Environment variables
 
 | Variable | Default | Matlab |
@@ -188,6 +213,10 @@ Sab kuch server par hi chalta hai — koi API key nahi, koi photo bahar nahi jaa
 | `NSFW_CORROBORATE` | `0.5` | NudeNet hit ke saath classifier ka kam se kam score |
 | `CLIP_GORE` / `CLIP_DRUGS` | `0.6` | Gore / drugs ki limit |
 | `CLIP_GORE_SIM` / `CLIP_DRUGS_SIM` | `0.30` / `0.28` | Photo description se kitni milni chahiye (zyada = kam strict) |
+| `ANTHROPIC_API_KEY` | — | AI moderation ke liye (na ho to AI band) |
+| `AI_MODEL` | `claude-opus-5-5` | AI model (`claude-haiku-5-5` = sasta) |
+| `AI_DAILY_LIMIT` | `500` | Din mein zyada se zyada kitne AI checks (kharcha limit) |
+| `AI_MODE` | `suspicious` | `all` = har text message AI ko (bahut mehenga) |
 | `STICKER_CLIP` | `0.3` | Sticker tabhi explicit maana jayega jab CLIP bhi itna porn samjhe (anime/cartoon galat pakadne se bachata hai) |
 
 ## Notes

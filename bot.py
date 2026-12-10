@@ -32,6 +32,7 @@ from telegram.ext import (
     filters,
 )
 
+import ai_mod
 import automod
 import vision
 
@@ -120,6 +121,7 @@ CHAT_COLUMNS = {
     "clean_service": "INTEGER DEFAULT 0",
     "notice_ttl": "INTEGER DEFAULT 0",
     "antiflood": "INTEGER DEFAULT 1",
+    "ai": "INTEGER DEFAULT 1",
     "nsfw_strikes": "INTEGER DEFAULT 3",
     "gore": "INTEGER DEFAULT 1",
     "drugs": "INTEGER DEFAULT 1",
@@ -638,6 +640,41 @@ async def run_automod(msg, context, s, uid: int) -> bool:
     return await punish(msg, context, uid, action, hit.category, hit.rule, text)
 
 
+async def ai_review(msg, context, s, uid: int, reported: bool = False) -> bool:
+    """Ask the AI about a message the regex filters let through. True when it acted.
+
+    Reported messages skip the "looks suspicious" pre-check. The chat's setting for the
+    category the AI picks decides the punishment; abuse material is always a ban.
+    """
+    if not ai_mod.enabled() or not s["ai"]:
+        return False
+    text = message_text(msg)
+    if not text or not (reported or ai_mod.worth_checking(text)):
+        return False
+    actions = filter_actions(s)
+    if not any(a != "off" for a in actions.values()):
+        return False
+    u = msg.from_user
+    replied = message_text(msg.reply_to_message) if msg.reply_to_message else ""
+    verdict = await ai_mod.judge(text, u.full_name if u else "", replied)
+    hit = verdict.hit() if verdict else None
+    if not hit:
+        return False
+    action, hit = automod.resolve([hit], actions)
+    if not action:
+        return False
+    if verdict.category == ai_mod.ABUSE:
+        action = "ban"
+    return await punish(msg, context, uid, action, hit.category, hit.rule, text)
+
+
+async def _ai_background(msg, context, s, uid: int) -> None:
+    try:
+        await ai_review(msg, context, s, uid)
+    except Exception:
+        log.exception("AI review failed")
+
+
 _activity: dict = {}  # (chat, user) -> deque of (time, message id, kind, normalised text)
 
 
@@ -842,6 +879,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
         if await enforce_content(msg, s, context, terms):
             return
+        # The AI takes a second or two, so it runs alongside the rest of the bot.
+        if s["ai"] and ai_mod.enabled():
+            context.application.create_task(_ai_background(msg, context, s, uid))
 
     if not media or is_authed(chat_id, uid, "media"):
         return
@@ -1649,7 +1689,10 @@ async def auto_review(target, context, uid: int) -> bool:
     """
     chat_id = target.chat_id
     s = settings(chat_id)
-    if not is_authed(chat_id, uid, "edit") and await run_automod(target, context, s, uid):
+    if not is_authed(chat_id, uid, "edit") and (
+        await run_automod(target, context, s, uid)
+        or await ai_review(target, context, s, uid, reported=True)
+    ):
         return True
     if is_media(target) and not is_authed(chat_id, uid, "media"):
         verdict = await media_verdict(target, s, context, force=True)
@@ -1795,6 +1838,30 @@ def _filter_command(cat: str):
 
 
 @admin_only
+async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    arg = context.args[0].lower() if context.args else ""
+    if arg in ("on", "off"):
+        set_setting(msg.chat_id, "ai", int(arg == "on"))
+        return await reply(msg, f"<b>AI moderation switched {arg}.</b> Other filters are unchanged.")
+    if not ai_mod.enabled():
+        return await reply(
+            msg,
+            "<b>AI moderation isn't set up.</b>\nThe bot owner has to add an Anthropic API key "
+            "on the server (see the README), then it works here automatically.",
+        )
+    used, limit = ai_mod.usage()
+    state = _state(settings(msg.chat_id)["ai"])
+    await reply(
+        msg,
+        f"<b>AI moderation is {state}.</b>\n"
+        f"Model: <code>{html.escape(ai_mod.MODEL)}</code> · checks today: {used}/{limit}\n"
+        "It reads messages the normal filters let through and acts using the same settings "
+        "(/promo, /dmbait, ...). Switch with <code>/ai on</code> or <code>/ai off</code>.",
+    )
+
+
+@admin_only
 async def cmd_antiflood(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     arg = context.args[0].lower() if context.args else ""
@@ -1838,6 +1905,15 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     if not hits:
         lines.append("  No filter matched.")
+    if not action and ai_mod.enabled() and s["ai"]:
+        v = await ai_mod.judge(text)
+        if v:
+            lines.append(f"  • AI: <b>{html.escape(v.category)}</b> ({v.confidence}) — {html.escape(v.reason)}")
+            hit = v.hit()
+            if hit:
+                action, _ = automod.resolve([hit], actions)
+                if action and v.category == ai_mod.ABUSE:
+                    action = "ban"
     verdict = ACTION_LABEL[action] if action else "No action"
     lines.append(f"\nResult: <b>{verdict}</b>")
     await reply(msg, "\n".join(lines))
@@ -2162,6 +2238,7 @@ HELP_SECTIONS = {
         "/automod — all filters in one panel\n"
         "/promo · /dmbait · /incest · /cuckold · /sexual · /badwords · /gaali · /phone · /antiflood "
         "— each takes <code>on</code> / <code>off</code> (or delete, warn, mute, ban)\n"
+        "/ai — AI moderation on/off (reads what the filters miss)\n"
         "/check <code>text</code> — see how a message would be treated\n"
         "/filterlog — recent automatic actions\n"
         "/blockpack — block the replied sticker's pack\n"
@@ -2408,6 +2485,7 @@ ADMIN_COMMANDS = [
     ("gaali", "Hindi maa-behen gaali filter on/off"),
     ("phone", "Phone-number filter on/off"),
     ("antiflood", "Flood control on/off"),
+    ("ai", "AI moderation on/off"),
     ("check", "Test how the filters treat a message"),
     ("filterlog", "Recent automatic actions"),
     ("blockpack", "Block the replied sticker's pack"),
@@ -2511,6 +2589,7 @@ def main():
         ("allowlist", "authlist"): cmd_allowlist,
         ("automod", "filters"): cmd_automod,
         ("antiflood",): cmd_antiflood,
+        ("ai",): cmd_ai,
         **{(FILTER_COMMANDS[cat],): _filter_command(cat) for cat in automod.CATEGORIES},
         ("check",): cmd_check,
         ("filterlog",): cmd_filterlog,

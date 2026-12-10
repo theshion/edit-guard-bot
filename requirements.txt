@@ -3,3 +3,4 @@ nudenet==3.4.2
 pillow>=10
 numpy>=1.26
 tokenizers>=0.19
+anthropic==2.19.0
