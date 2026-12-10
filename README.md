@@ -212,15 +212,28 @@ cd ~/edit-guard-bot && ./ai-local.sh
 Regex filters sirf wahi pakadte hain jo pehle se likha hai. AI naye tarike bhi samajhta hai —
 `c!!p r;;p`, ghuma-phira ke likha promotion, "frndship karogi?" jaisa girl hunting.
 
-- **Kaise chalta hai:** normal filters ke baad, sirf likha hua text (file ka naam nahi) — jo message "suspicious" lagta hai (buy/sell, dm, girl,
-  video, link, number, @username, `c!!p` jaise chhupe shabd...) wo [Claude](https://www.anthropic.com)
-  ko jaata hai. Claude batata hai kaunsi category hai (promo, dmbait, sexual...) — saza group ki usi
-  category ki setting se milti hai, lekin **AI sirf message delete karta hai** — ban/mute/warn kabhi nahi
-  (`AI_MAX_ACTION=warn` se badal sakte ho). Ban sirf pakke regex filters karte hain.
-- **Gaali par kuch nahi:** AI sirf promotion/scam, bacchon wala abuse material, DM baiting, incest, cuckold aur phone number dekhta hai. Gaali, gande shabd, sexual slang AI ke liye "none" hain — un par sirf aapke normal filters (`/badwords`, `/gaali`, `/sexual`) chalte hain.
+#### AI kaise faisla karta hai (local aur Claude dono)
+
+- **AI faisla karta hai, words nahi:** AI on ho to word filters (promo, dmbait, sexual, badwords...) khud
+  kuch delete nahi karte — sirf message ko AI ke paas bhejte hain. AI poora message (aur jis message ka
+  reply hai wo bhi) padh ke samajhta hai ki banda kya keh raha hai, phir decide karta hai. Sirf ye cheezein
+  bina AI ke turant hat ti hain: dusre group/channel ke link, phone number, aur bacchon wale abuse material ke ad.
+- **Baaki messages:** jo message "suspicious" lagta hai (buy/sell, dm, girl, video, link, number,
+  @username, `c!!p` jaise chhupe shabd...) wo bhi AI padhta hai. Sirf likha hua text jaata hai (file ka naam nahi).
+- **Saza:** AI batata hai kaunsi category hai (promo, dmbait, sexual...) — group ki usi category ki
+  setting lagti hai, lekin **AI sirf message delete karta hai** — ban/mute/warn kabhi nahi
+  (`AI_MAX_ACTION=warn` se badal sakte ho).
+- **Saboot chahiye:** AI ki category tabhi maani jaati hai jab message mein us type ke shabd hon — promo ke
+  liye sell/buy/price/dm/@id/link..., DM bait ke liye dm/msg/call/girl..., incest ke liye family wale shabd.
+  "dusre account se chal ni rha" jaise normal message par AI galti se "promo" bole to bhi kuch nahi hota.
+- **Gaali par kuch nahi:** gaali, gande shabd, sexual gaali/mazak AI ke liye "none" hain. `sexual` sirf asli
+  maang ke liye hai — paise lekar sex, nudes, sex video call, flash. AI on ho to `/badwords` aur `/gaali` word
+  filters bhi kuch delete nahi karte; sakht word filter chahiye to `/ai off`.
+- **AI jawab na de** (server band, bahut busy, daily limit) to normal filters pehle ki tarah kaam karte hain
+  (gaali filters chhod ke).
 - **Pakka ho tab hi:** "high" confidence = poori saza, "medium" = sirf warn, "low" = kuch nahi.
 - **Speed:** AI background mein chalta hai, baaki bot slow nahi hota. Ek message ~1–3 second.
-- **`/report`** wale message bhi AI dekhta hai (suspicious na lage tab bhi). **`/check text`** AI ki raay bhi dikhata hai.
+- **`/report`** wale message bhi AI dekhta hai (suspicious na lage tab bhi). **`/check text`** filters aur AI dono ki raay dikhata hai.
 - **`/ai on` / `/ai off`** — group mein band/chalu; `/ai` se aaj ke checks dikhte hain.
 - **Privacy:** suspicious messages ka text, bhejne wale ka naam aur reply wala text Anthropic ke API par jaata hai.
 

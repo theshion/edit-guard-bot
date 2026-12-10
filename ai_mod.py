@@ -1,4 +1,7 @@
-"""Optional AI moderation: an AI model reads messages the regex filters let through.
+"""Optional AI moderation: an AI model reads the message and decides.
+
+The word filters only flag a message for the AI; the AI makes the call (links to other
+chats, phone numbers and child-abuse ads are still removed straight away by the bot).
 
 Two backends:
 - local (LOCAL_AI_URL set): a free open-source model served by llama.cpp on the same
@@ -46,9 +49,10 @@ FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "clau
 
 # The AI's labels: the bot's own filter categories plus abuse material (counted as promotion).
 ABUSE = "abuse_material"
-# Swearing is part of the group's normal chat, so the AI never judges gaali, dirty
-# words or sexual slang - those stay with the regular filters the admins control.
-AI_CATEGORIES = ("promo", "dmbait", "incest", "cuckold", "phone")
+# Swearing is part of the group's normal chat, so the AI never removes gaali or dirty
+# words ("badwords" and "abuse" are not among its answers); "sexual" is only for real
+# requests for sex, nudes or paid sex.
+AI_CATEGORIES = ("promo", "dmbait", "sexual", "incest", "cuckold", "phone")
 LABELS = [*AI_CATEGORIES, ABUSE, "none"]
 
 SYSTEM = """You moderate a large Indian Telegram group ("Random Chat group") where people chat in Hinglish (Hindi in Latin script), English and some Hindi. You get one message at a time and decide whether it breaks the group's rules.
@@ -57,6 +61,7 @@ Categories:
 - promo: advertising or selling anything — Telegram/Instagram accounts, virtual numbers, followers, account recovery/removal/unban/hacking services, "IP fix", paid or adult services, earning/crypto/job/investment schemes, invitations to other groups or channels, "LMK @seller", "trusted mm accepted".
 - abuse_material: offering, selling, asking for or sharing sexual material involving children or minors, or rape videos — including disguised spellings like "cp", "c!!p", "r;;p", "kids mms", "teen collection".
 - dmbait: luring people, usually girls, into private chats or calls — "girls dm me", "any girl from Delhi?", "koi ladki hai?", "msg me I will tell you", "call pe baat karo", "frndship karogi?" aimed at a girl.
+- sexual: seriously asking for or offering sex, paid sex, nudes, sexting, sex video calls or flashing — "koi ladki paise lekar sex karegi", "send nudes", "vc pe nangi hogi?", "lemme flash u". Gaali and sexual jokes are not this.
 - incest: sexual talk about family members (mother, sister, cousin, bhabhi, step-family).
 - cuckold: cuckold, wife sharing, "bull" for couples, hotwife.
 - phone: sharing a phone number.
@@ -66,6 +71,7 @@ Swearing is allowed in this group. Gaali and abuse of any kind — Hindi or Engl
 
 Common mistakes to avoid:
 - Insults and gaali ("apne baap ko bol", "rendi bot", "lund bot", "bsdk", "teri maa ki ...") are "none". Mentioning a father, mother or sister is NOT incest — and neither is maa-behen gaali; incest means someone seriously talking about or seeking sex with family members.
+- Promo means offering or selling something to other people. Talking about your own account or ID ("dusre account se chal ni rha", "mera id ban ho gaya"), asking for help, or asking admins for a role or title is "none".
 - Words like "video", "mp4", "gif", "meme", "sticker" or a file name are "none". Only call something abuse_material when it clearly offers, sells or asks for sexual content involving minors.
 - Pick a category only when the message itself clearly does what the category describes. If it is a joke, sarcasm, a complaint, or you would need to guess, answer "none".
 
@@ -98,6 +104,43 @@ SUSPECT = re.compile(
 )
 _DISGUISED = re.compile(r"[a-z][!;:*_.|]{1,3}[a-z]")
 
+# A verdict only counts when the message contains words that fit the category: small
+# models sometimes "find" a sale or a DM request in harmless chat.
+EVIDENCE = {
+    "promo": re.compile(
+        r"\b(?:buy\w*|sell\w*|sale|bech\w*|kharid\w*|price|rate|rs|inr|usdt|crypto|paid|pay\w*|"
+        r"service\w*|available|avl|stock|dm|pm|inbox|ib|lmk|contact|join|channel|group|gc|links?|"
+        r"offer\w*|deal\w*|cheap|sasta|earn\w*|profit|invest\w*|jobs?|mm|escrow|trusted|followers?|"
+        r"recover\w*|unban\w*|remov\w*|hack\w*|virtual|vid\w*|mms|content|contant|collection|"
+        r"cp|rp|18|xxx|adult)\b|@\w{4,}|https?://|t\.me|www\.|₹|\$"),
+    "dmbait": re.compile(
+        r"\b(?:dm|pm|inbox|ib|msg|message|text|call|vc|chat|baat|contact|add|snap\w*|insta\w*|ig|"
+        r"whatsapp|wp|numbers?|no|girls?|ladki\w*|ldki\w*|female\w*|aunty|bhabhi|frnd\w*|"
+        r"friend\w*|dost\w*|single|private|personal|secret)\b|@\w{4,}"),
+    "sexual": re.compile(
+        r"\b(?:sex\w*|nude\w*|nang\w*|naked|boobs?|tits?|dick|pussy|chut|lund|chud\w*|chod\w*|"
+        r"pel\w*|ghapa\w*|thok\w*|bur|flash\w*|sext\w*|horny|hot|xxx|18|adult|vc|video|paise|"
+        r"paid|rate|night|room|hotel|service|maal|kiss\w*|suck\w*|fuck\w*|fuk\w*|bang\w*|"
+        r"bed|body|kapde|cloth\w*)\b"),
+    "incest": re.compile(r"\b(?:mom\w*|mother|mummy|mumma|mumy|maa|mama|mami|sis\w*|behen|bahen|"
+                         r"behan|bahan|didi|bhabhi|bhabi|cousin|step\w*|aunty|chachi|mausi|bua|"
+                         r"beti|daughter|son|beta|bhai\w*|brother|papa|dad|father|family|saali|sali)\b"),
+    "cuckold": re.compile(r"\b(?:cuck\w*|bull|hotwife|wife|biwi|patni|couples?|shar\w*|swap\w*|"
+                          r"husband|pati)\b"),
+}
+_DIGITS = re.compile(r"\d")
+
+
+def has_evidence(category: str, text: str) -> bool:
+    """Does the message contain anything that fits the AI's chosen category?"""
+    if category == "phone":
+        return len(_DIGITS.findall(text)) >= 8 or bool(automod.phone_number(text))
+    if category == ABUSE:
+        return bool(EVIDENCE["promo"].search(automod.normalize(text))
+                    or len(_DISGUISED.findall(automod.base_text(text))) >= 1)
+    rx = EVIDENCE.get(category)
+    return bool(rx and rx.search(automod.normalize(text)))
+
 
 @dataclass
 class Verdict:
@@ -105,11 +148,16 @@ class Verdict:
     confidence: str
     reason: str
 
-    def hit(self):
-        """-> automod.Hit for the filters, or None when nothing should happen."""
+    def hit(self, text: str = None):
+        """-> automod.Hit for the filters, or None when nothing should happen.
+
+        With `text`, the message must also contain words that fit the category.
+        """
         if self.category == "none" or self.confidence == "low":
             return None
         if MIN_CONFIDENCE == "high" and self.confidence != "high":
+            return None
+        if text is not None and not has_evidence(self.category, text):
             return None
         cat = "promo" if self.category == ABUSE else self.category
         if cat not in AI_CATEGORIES:

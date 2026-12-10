@@ -586,7 +586,7 @@ async def promo_signals(msg, context, text: str) -> list:
 
 
 async def punish(msg, context, uid: int, action: str, category: str, rule: str,
-                 text: str = "", mute_for: int = AUTO_MUTE, extra_ids=()) -> bool:
+                 text: str = "", mute_for: int = AUTO_MUTE, extra_ids=(), why: str = "Matched") -> bool:
     """Remove the message and apply the penalty. Returns False if nothing could be done."""
     bot, chat_id = context.bot, msg.chat_id
     removed = await delete(bot, chat_id, msg.message_id)
@@ -628,56 +628,102 @@ async def punish(msg, context, uid: int, action: str, category: str, rule: str,
         bot,
         chat_id,
         f"{ACTION_ICON[action]} <b>{html.escape(label)}</b> · {mention_of(msg)}\n"
-        f"{outcome}\n<i>Matched: {html.escape(rule)}</i>",
+        f"{outcome}\n<i>{why}: {html.escape(rule)}</i>",
         markup,
         ttl=long_ttl(chat_id) if markup else None,
     )
     return True
 
 
-async def run_automod(msg, context, s, uid: int) -> bool:
-    """Classify the message and act on it. True when the message was handled."""
+# Matches exact enough to act on without asking the AI: links to other chats, phone
+# numbers and child-abuse ads. Every other filter match only flags the message for the AI.
+SURE_RULES = {"invite link", "links another chat", "invite link in name",
+              "child abuse material", "abuse material"}
+# The AI allows swearing, so when it can't answer these word filters don't step in either.
+NO_FALLBACK = {"badwords", "abuse"}
+
+
+def ai_on(s) -> bool:
+    return bool(s["ai"]) and ai_mod.enabled()
+
+
+def sure_hits(hits: list) -> list:
+    return [h for h in hits if h.rule in SURE_RULES
+            or (h.category == "phone" and h.strength == automod.STRONG)]
+
+
+def fallback_ok(hit) -> bool:
+    """May a filter match act by itself when the AI couldn't give an answer?"""
+    return hit.strength == automod.STRONG and hit.category not in NO_FALLBACK
+
+
+def ai_text(msg) -> str:
+    """Only what the person actually wrote - never file names (a GIF called "...mp4")."""
+    return "\n".join(t for t in (msg.text, msg.caption) if t)
+
+
+async def run_automod(msg, context, s, uid: int, reported: bool = False):
+    """Run the filters. -> "done" when the bot acted, "ai" when the match was handed to
+    the AI to decide (already decided for reported messages), None when nothing matched."""
     actions = filter_actions(s)
     if not any(a != "off" for a in actions.values()):
-        return False
+        return None
     text = message_text(msg)
     hits = automod.classify(text)
-    action, hit = automod.resolve(hits, actions)
-    if action != "ban" and actions["promo"] != "off":
+    if actions["promo"] != "off":
         hits += await promo_signals(msg, context, text)
-        action, hit = automod.resolve(hits, actions)
+    action, hit = automod.resolve(hits, actions)
     if not action:
-        return False
-    return await punish(msg, context, uid, action, hit.category, hit.rule, text)
+        return None
+    if ai_on(s):
+        sure_action, sure_hit = automod.resolve(sure_hits(hits), actions)
+        if sure_action:
+            action, hit = sure_action, sure_hit
+        else:
+            # A word matched - the AI reads the message and decides what it means.
+            if reported:
+                acted = await ai_review(msg, context, s, uid, True, (action, hit))
+                return "done" if acted else "ai"
+            context.application.create_task(_ai_background(msg, context, s, uid, (action, hit)))
+            return "ai"
+    return "done" if await punish(msg, context, uid, action, hit.category, hit.rule, text) else None
 
 
-async def ai_review(msg, context, s, uid: int, reported: bool = False) -> bool:
-    """Ask the AI about a message the regex filters let through. True when it acted.
+async def ai_review(msg, context, s, uid: int, reported: bool = False, flagged=None) -> bool:
+    """Let the AI judge a message. True when it acted.
 
-    Reported messages skip the "looks suspicious" pre-check. The chat's setting for the
-    category the AI picks decides the punishment, capped at AI_MAX_ACTION (delete by
-    default): the AI never bans or mutes anyone by itself.
+    `flagged` is (action, hit) from a word filter that matched: such messages always go to
+    the AI, and the filter only acts by itself if the AI gives no answer (down, busy or
+    over its limit). Reported messages skip the "looks suspicious" pre-check. The chat's
+    setting for the category the AI picks decides the punishment, capped at AI_MAX_ACTION
+    (delete by default): the AI never bans or mutes anyone by itself.
     """
-    if not ai_mod.enabled() or not s["ai"]:
+    if not ai_on(s):
         return False
-    # Only what the person actually wrote - never file names (a GIF called "...mp4").
-    text = "\n".join(t for t in (msg.text, msg.caption) if t)
-    if not text or not (reported or ai_mod.worth_checking(text)):
+    text = ai_text(msg)
+    if not (reported or flagged or (text and ai_mod.worth_checking(text))):
         return False
     actions = filter_actions(s)
     if not any(a != "off" for a in actions.values()):
         return False
-    u = msg.from_user
-    replied = message_text(msg.reply_to_message) if msg.reply_to_message else ""
-    verdict = await ai_mod.judge(text, u.full_name if u else "", replied)
-    hit = verdict.hit() if verdict else None
+    verdict = None
+    if text:
+        u = msg.from_user
+        replied = message_text(msg.reply_to_message) if msg.reply_to_message else ""
+        verdict = await ai_mod.judge(text, u.full_name if u else "", replied)
+    if verdict is None:
+        if flagged and fallback_ok(flagged[1]):
+            action, hit = flagged
+            return await punish(msg, context, uid, action, hit.category, hit.rule, message_text(msg))
+        return False
+    hit = verdict.hit(text)
     if not hit:
         return False
     action, hit = automod.resolve([hit], actions)
     if not action:
         return False
     action = _ai_cap(action)
-    return await punish(msg, context, uid, action, hit.category, hit.rule, text)
+    return await punish(msg, context, uid, action, hit.category, hit.rule, text, why="Reason")
 
 
 def _ai_cap(action: str) -> str:
@@ -686,9 +732,9 @@ def _ai_cap(action: str) -> str:
     return action if automod.ACTION_RANK[action] <= automod.ACTION_RANK[cap] else cap
 
 
-async def _ai_background(msg, context, s, uid: int) -> None:
+async def _ai_background(msg, context, s, uid: int, flagged=None) -> None:
     try:
-        await ai_review(msg, context, s, uid)
+        await ai_review(msg, context, s, uid, flagged=flagged)
     except Exception:
         log.exception("AI review failed")
 
@@ -891,7 +937,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid, admin = await sender_info(msg, context)
     # Filters, flood control, locks and the blocklist apply to regular members only.
     if not admin and not is_authed(chat_id, uid, "edit"):
-        if await run_automod(msg, context, s, uid):
+        filtered = await run_automod(msg, context, s, uid)
+        if filtered == "done":
             return
         if s["antiflood"] and not msg.sender_chat:
             flood = flood_check(msg, uid)
@@ -904,7 +951,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if await enforce_content(msg, s, context, terms):
             return
         # The AI takes a second or two, so it runs alongside the rest of the bot.
-        if s["ai"] and ai_mod.enabled():
+        if filtered is None and ai_on(s):
             context.application.create_task(_ai_background(msg, context, s, uid))
 
     if not media or is_authed(chat_id, uid, "media"):
@@ -1713,11 +1760,12 @@ async def auto_review(target, context, uid: int) -> bool:
     """
     chat_id = target.chat_id
     s = settings(chat_id)
-    if not is_authed(chat_id, uid, "edit") and (
-        await run_automod(target, context, s, uid)
-        or await ai_review(target, context, s, uid, reported=True)
-    ):
-        return True
+    if not is_authed(chat_id, uid, "edit"):
+        filtered = await run_automod(target, context, s, uid, reported=True)
+        if filtered == "done" or (
+            filtered is None and await ai_review(target, context, s, uid, reported=True)
+        ):
+            return True
     if is_media(target) and not is_authed(chat_id, uid, "media"):
         verdict = await media_verdict(target, s, context, force=True)
         if verdict:
@@ -1879,7 +1927,9 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg,
         f"<b>AI moderation is {state}.</b>\n"
         f"Checks today: {used}{f'/{limit}' if limit else ''} · waiting now: {waiting}\n"
-        "It reviews suspicious messages the normal filters let through and only ever deletes. "
+        "It reads suspicious messages and decides. Word filters only flag a message for it; "
+        "links to other chats, phone numbers and child-abuse ads are removed straight away. "
+        "It only ever deletes, and it leaves gaali alone. "
         "Switch with <code>/ai on</code> or <code>/ai off</code>.",
     )
 
@@ -1928,15 +1978,24 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     if not hits:
         lines.append("  No filter matched.")
-    if not action and ai_mod.enabled() and s["ai"]:
+    sure_action, _ = automod.resolve(sure_hits(hits), actions)
+    if ai_on(s) and not sure_action:
+        flagged = (action, hit) if action else None
         v = await ai_mod.judge(text)
         if v:
             lines.append(f"  • Auto-review: <b>{html.escape(v.category)}</b> ({v.confidence}) — {html.escape(v.reason)}")
-            hit = v.hit()
-            if hit:
-                action, _ = automod.resolve([hit], actions)
+            ai_hit = v.hit(text)
+            action = None
+            if ai_hit:
+                action, _ = automod.resolve([ai_hit], actions)
                 if action:
                     action = _ai_cap(action)
+            if flagged and not action:
+                lines.append("  <i>The AI decided the filter match is harmless.</i>")
+        elif flagged:
+            if not fallback_ok(hit):
+                action = None
+            lines.append("  <i>Auto-review gave no answer — the filters decide.</i>")
     verdict = ACTION_LABEL[action] if action else "No action"
     lines.append(f"\nResult: <b>{verdict}</b>")
     await reply(msg, "\n".join(lines))
