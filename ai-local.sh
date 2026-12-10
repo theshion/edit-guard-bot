@@ -61,7 +61,8 @@ docker run -d --name editguard-ai --restart unless-stopped --network editguard-n
 
 printf "Starting the model"
 i=0
-until docker logs editguard-ai 2>&1 | grep -q "server is listening"; do
+# Older llama.cpp builds log "server is listening", newer ones "listening on http://..."
+until docker logs editguard-ai 2>&1 | grep -qE "server is listening|listening on http"; do
   i=$((i + 1))
   if [ $i -gt 90 ] || [ "$(docker inspect -f '{{.State.Running}}' editguard-ai)" != true ]; then
     echo; echo "The model didn't start. Last log lines:"; docker logs --tail 20 editguard-ai; exit 1
