@@ -391,12 +391,19 @@ def _media_sources(msg) -> list:
     return out
 
 
-def _scan_sync(raw, workdir, want):
-    return vision.analyse(vision.prepare_frames(raw, workdir), want)
+def _scan_sync(raw, workdir, want, preview=False):
+    frames = vision.prepare_frames(raw, workdir)
+    scores = vision.analyse(frames, want)
+    if preview:  # built now because the frames are deleted after the scan
+        scores["preview"] = vision.pixel_preview(frames)
+    return scores
 
 
-async def scan_media(msg, want=("nudity", "explicit", "gore", "drugs")) -> dict:
-    """Download the message's media (several frames for videos/GIFs) and score it."""
+async def scan_media(msg, want=("nudity", "explicit", "gore", "drugs"), preview=False) -> dict:
+    """Download the message's media (several frames for videos/GIFs) and score it.
+
+    `preview` adds a coarse mosaic of the frames (scores["preview"]) for the log channel.
+    """
     sources = _media_sources(msg)
     if not sources:
         return {}
@@ -413,7 +420,7 @@ async def scan_media(msg, want=("nudity", "explicit", "gore", "drugs")) -> dict:
         if not raw:
             return {}
         async with _scan_slot:
-            return await asyncio.to_thread(_scan_sync, raw, workdir, tuple(want))
+            return await asyncio.to_thread(_scan_sync, raw, workdir, tuple(want), preview)
     except Exception as e:  # never let a scan failure break the bot
         log.warning("media scan failed: %s", e)
         return {}
@@ -830,7 +837,9 @@ async def media_verdict(msg, s, context, force: bool = False):
     want = {"gore", "drugs"} & checks
     if "nsfw" in checks:
         want |= {"nudity", "explicit"}
-    scores = await scan_media(msg, want)
+    # Explicit photos/videos get a mosaic for the log channel (stickers show their pack link).
+    preview = "nsfw" in checks and not sticker and bool(settings(msg.chat_id)["log_chat"])
+    scores = await scan_media(msg, want, preview=preview)
     verdict = media_decision(scores, checks, drawn=bool(sticker))
     if not verdict:
         return None
@@ -941,6 +950,7 @@ _media_scores: dict = {}  # (chat, message) -> media scan scores, kept for the l
 SCORE_LABELS = (("nudity", "NudeNet"), ("explicit", "porn classifier"), ("porn", "CLIP porn"),
                 ("gore", "gore"), ("drugs", "drugs"))
 PROOF_KINDS = {"drugs", "gore"}  # media re-posted (behind a spoiler) so admins can check it
+PREVIEW_NOTE = "Pixelated preview · the original is never copied here"
 
 
 def media_desc(msg) -> str:
@@ -1008,8 +1018,11 @@ def log_action(msg, uid: int, action: str, category: str, rule: str, by: str, wh
     elif action == "mute":
         buttons.append(Btn("Unmute", callback_data=f"lg:unmute:{msg.chat_id}:{uid}"))
     markup = InlineKeyboardMarkup([buttons]) if buttons else None
-    # Explicit media is never copied: it could be illegal (minors) and the scores say enough.
+    # Explicit media is never copied: it could be illegal (minors). A coarse mosaic is
+    # enough to spot a false alarm without passing the picture on.
     proof = _proof_media(msg) if category in PROOF_KINDS else None
+    if category == "nsfw" and scores and scores.get("preview"):
+        proof = ("send_photo", scores["preview"], True)
     _queue_log(msg.chat_id, target, "\n".join(lines), markup, proof)
 
 
@@ -1044,6 +1057,8 @@ async def log_worker(bot) -> None:
                 if proof:
                     method, file_id, blur = proof
                     extra = {"has_spoiler": True} if blur else {}
+                    if isinstance(file_id, bytes):
+                        extra["caption"] = PREVIEW_NOTE
                     await getattr(bot, method)(target, file_id, reply_to_message_id=sent.message_id, **extra)
                 break
             except RetryAfter as e:

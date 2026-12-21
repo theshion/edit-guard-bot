@@ -16,6 +16,7 @@ Tested on 422 everyday photos (COCO + samples): no false alarms at the defaults.
 Models are prepared once by fetch_models.py (run during `docker build`). If a model
 is missing the matching check is skipped and the bot keeps working.
 """
+import io
 import json
 import logging
 import os
@@ -418,6 +419,40 @@ def prepare_frames(raw: list, workdir: str) -> list:
             if to_rgb_jpeg(path, dst):
                 frames.append(dst)
     return frames
+
+
+def pixel_preview(paths: list, blocks: int = 16, frames: int = 4, height: int = 240):
+    """A coarse mosaic of up to `frames` frames (JPEG bytes) for the moderators' log.
+
+    Each frame is cut down to `blocks` squares on its long side, so a moderator can tell a
+    false alarm (a shop, a cartoon, a face) from a real nude, but no body detail survives.
+    """
+    if not paths:
+        return None
+    step = max(1, len(paths) // frames)
+    tiles = []
+    for p in paths[::step][:frames]:
+        try:
+            with Image.open(p) as im:
+                im = im.convert("RGB")
+                w, h = im.size
+                scale = blocks / max(w, h)
+                small = im.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.BOX)
+                big_w = max(1, round(small.width * height / small.height))
+                tiles.append(small.resize((big_w, height), Image.NEAREST))
+        except Exception as e:
+            log.info("preview failed on %s: %s", p, e)
+    if not tiles:
+        return None
+    gap = 6
+    sheet = Image.new("RGB", (sum(t.width for t in tiles) + gap * (len(tiles) - 1), height), (40, 40, 40))
+    x = 0
+    for t in tiles:
+        sheet.paste(t, (x, 0))
+        x += t.width + gap
+    buf = io.BytesIO()
+    sheet.save(buf, "JPEG", quality=80)
+    return buf.getvalue()
 
 
 # -------------------------------------------------------- prompt bank builder

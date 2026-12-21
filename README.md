@@ -95,8 +95,10 @@ Ya `/automod` panel mein button daba ke: off → delete → warn → mute (24h) 
 galtiyan pakdi ja sakein. Har post mein: kis user par, kya action, kyu (rule ya AI ka reason), **kisne
 decide kiya** (word filter / AI local / AI confirmed by Claude / media scan / flood control), poora message
 aur jis message ka reply tha. Media ke liye scores aur sticker pack ka link. Drugs/gore wali photo-video
-spoiler ke peeche dobara post hoti hai taaki check kar sako; **porn/nude media kabhi copy nahi hoti**
-(usme minors ho sakte hain — wo illegal hai), sirf scores dikhte hain. Ban/mute wali post par
+spoiler ke peeche dobara post hoti hai taaki check kar sako. **Porn/nude media kabhi copy nahi hoti**
+(usme minors ho sakte hain — wo illegal hai): uski jagah ek **pixelated preview** (16 bade blocks,
+video ke 4 frames tak) aata hai — body ki koi detail nahi, par dikh jaata hai ki photo dukaan, cartoon
+ya insaan ki thi, yaani galat delete pakad sakte ho. Stickers ke liye pack ka link hi kaafi hai. Ban/mute wali post par
 **Lift ban / Unmute** button hai. Har raat 23:55 (IST) din ki report aati hai.
 
 1. Ek **private** channel banao, bot ko admin banao (*Post messages* ke saath).
