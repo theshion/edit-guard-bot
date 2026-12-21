@@ -718,7 +718,8 @@ async def ai_review(msg, context, s, uid: int, reported: bool = False, flagged=N
     the AI, and the filter only acts by itself if the AI gives no answer (down, busy or
     over its limit). Reported messages skip the "looks suspicious" pre-check. The chat's
     setting for the category the AI picks decides the punishment, capped at AI_MAX_ACTION
-    (delete by default): the AI never bans or mutes anyone by itself.
+    (delete by default). The one exception: scam/promotion that Claude confirms with high
+    confidence is banned (ai_mod.may_ban), so spam accounts can't come back.
     """
     if not ai_on(s):
         return False
@@ -745,7 +746,7 @@ async def ai_review(msg, context, s, uid: int, reported: bool = False, flagged=N
     action, hit = automod.resolve([hit], actions)
     if not action:
         return False
-    action = _ai_cap(action)
+    action = "ban" if ai_mod.may_ban(verdict, hit.category) else _ai_cap(action)
     return await punish(msg, context, uid, action, hit.category, hit.rule, text, why="Reason",
                         by=AI_SOURCE.get(verdict.source, "AI"))
 

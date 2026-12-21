@@ -42,6 +42,9 @@ DAILY_LIMIT = int(os.environ.get(
 MODE = os.environ.get("AI_MODE", "suspicious")
 # The AI never bans or mutes on its own: by default it can only delete the message.
 MAX_ACTION = os.environ.get("AI_MAX_ACTION", "delete")
+# Exception: scam/promotion posts that Claude confirms with high confidence get a ban, so
+# spam accounts can't come back. A local verdict alone never bans. AI_BAN= turns it off.
+BAN_CATEGORIES = {c.strip() for c in os.environ.get("AI_BAN", "promo").split(",") if c.strip()}
 # Small local models guess more often, so by default they only act when sure. With both
 # backends Claude has the last word, and a local verdict alone (Claude unreachable or
 # out of budget) still has to be sure.
@@ -171,6 +174,12 @@ class Verdict:
             return None
         strength = automod.STRONG if self.confidence == "high" else automod.WEAK
         return automod.Hit(cat, strength, (self.reason or "auto-review")[:120])
+
+
+def may_ban(verdict, category: str) -> bool:
+    """Ban (not just delete) for a Claude-confirmed, high-confidence verdict in BAN_CATEGORIES."""
+    return (verdict is not None and verdict.source == "claude" and verdict.confidence == "high"
+            and category in BAN_CATEGORIES)
 
 
 _client = None

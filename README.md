@@ -241,6 +241,10 @@ Regex filters sirf wahi pakadte hain jo pehle se likha hai. AI naye tarike bhi s
 - **Saza:** AI batata hai kaunsi category hai (promo, dmbait, sexual...) — group ki usi category ki
   setting lagti hai, lekin **AI sirf message delete karta hai** — ban/mute/warn kabhi nahi
   (`AI_MAX_ACTION=warn` se badal sakte ho).
+- **Scam/promotion = ban:** sirf ek exception — jab **Claude confirm kare** (high confidence) ki message
+  promotion/scam hai (USDT/crypto scheme, paid group, "earning" ad...), to banda **ban** hota hai taaki spam
+  account wapas na aaye. Sirf local model ke kehne par kabhi ban nahi. Galti lage to log channel ki post
+  par **Lift ban** dabao. `AI_BAN=` (khaali) se ye band; `AI_BAN=promo,sexual` se aur categories.
 - **Saboot chahiye:** AI ki category tabhi maani jaati hai jab message mein us type ke shabd hon — promo ke
   liye sell/buy/price/dm/@id/link..., DM bait ke liye dm/msg/call/girl..., incest ke liye family wale shabd.
   "dusre account se chal ni rha" jaise normal message par AI galti se "promo" bole to bhi kuch nahi hota.
@@ -326,6 +330,7 @@ Google account ki cookies, kabhi commit mat karna).
 | `AI_DAILY_LIMIT` | `500` (Claude) / `150` (local + Claude) / no limit (local) | Din mein zyada se zyada kitne Claude checks (kharcha limit) |
 | `AI_MODE` | `suspicious` | `all` = har text message AI ko |
 | `AI_MAX_ACTION` | `delete` | AI zyada se zyada kya kar sakta hai (`delete` / `warn` / `mute` / `ban`) |
+| `AI_BAN` | `promo` | In categories mein Claude-confirmed (high confidence) message = ban (khaali = band) |
 | `AI_MIN_CONFIDENCE` | `medium` (Claude) / `high` (local) | `high` = sirf pakka ho tab action |
 | `LOCAL_AI_URL` / `LOCAL_AI_MODEL` | — | `./ai-local.sh` khud set karta hai |
 | `MEDIA_SPAM_LIMIT` | `4` | Itne explicit/gore media 10 minute mein = ban (`0` = band) |
