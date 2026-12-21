@@ -40,6 +40,11 @@ setv() {
 # ask KEY "prompt" regex [secret]
 ask() {
   local key=$1 prompt=$2 pattern=$3 secret=${4:-} value
+  value=$(getv "$key")
+  if [[ $value =~ $pattern ]]; then
+    echo "$key: already saved (edit $ENV to change it)"
+    return 0
+  fi
   while true; do
     if [ -n "$secret" ]; then
       read -rsp "$prompt: " value
