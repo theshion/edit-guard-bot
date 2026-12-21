@@ -85,9 +85,23 @@ Ya `/automod` panel mein button daba ke: off → delete → warn → mute (24h) 
 | `/automod` | Saare filters ek panel mein |
 | `/check <text>` | Dekho koi message kis filter mein aata (kuch delete nahi hota) |
 | `/filterlog` | Pichhle automatic actions (7 din) |
+| `/logchannel` | Har automatic action ek channel mein — reason aur message ke saath (neeche dekho) |
+| `/stats` / `/stats 7d` | Bot ne kya kiya aur kyu — kitne ban/mute/delete, kis wajah se, kisne decide kiya |
 | `/blockpack` | Sticker par reply karo — poora pack block |
 | `/unblockpack` | Pack wapas allow |
 | `/packs` | Blocked packs ki list |
+
+**Log channel:** bot har automatic ban, mute, warning aur delete ek channel mein post karta hai, taaki
+galtiyan pakdi ja sakein. Har post mein: kis user par, kya action, kyu (rule ya AI ka reason), **kisne
+decide kiya** (word filter / AI local / AI confirmed by Claude / media scan / flood control), poora message
+aur jis message ka reply tha. Media ke liye scores aur sticker pack ka link. Drugs/gore wali photo-video
+spoiler ke peeche dobara post hoti hai taaki check kar sako; **porn/nude media kabhi copy nahi hoti**
+(usme minors ho sakte hain — wo illegal hai), sirf scores dikhte hain. Ban/mute wali post par
+**Lift ban / Unmute** button hai. Har raat 23:55 (IST) din ki report aati hai.
+
+1. Ek **private** channel banao, bot ko admin banao (*Post messages* ke saath).
+2. Group mein: `/logchannel @channelname` — ya channel ki koi post group mein forward karke us par `/logchannel` reply karo.
+3. Sirf channel ka admin hi link kar sakta hai. Band: `/logchannel off`.
 
 **Explicit media strikes:** sirf tab strike jab NudeNet nudity confirm kare (baaki explicit/gore/drugs media bas delete); 24 ghante mein 3 strike = ban
 

@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import time
 from collections import deque
+from datetime import datetime, time as dtime, timedelta, timezone
 
 from telegram import (
     BotCommand,
@@ -21,7 +22,7 @@ from telegram import (
 )
 from telegram import InlineKeyboardButton as Btn
 from telegram.constants import ChatMemberStatus, MessageEntityType, ParseMode
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -130,6 +131,7 @@ CHAT_COLUMNS = {
     "nsfw_strikes": "INTEGER DEFAULT 3",
     "gore": "INTEGER DEFAULT 1",
     "drugs": "INTEGER DEFAULT 1",
+    "log_chat": "INTEGER DEFAULT 0",  # channel that gets a record of every automatic action
 }
 # One action column per auto-moderation category: f_promo, f_dmbait, ...
 FILTER_COLUMNS = {cat: f"f_{cat}" for cat in automod.CATEGORIES}
@@ -157,6 +159,11 @@ if db.execute("PRAGMA user_version").fetchone()[0] < 4:
     for _col in FILTER_COLUMNS.values():
         db.execute(f"UPDATE chats SET {_col}='delete' WHERE {_col} IN ('warn','mute','ban')")
     db.execute("PRAGMA user_version=4")
+if db.execute("PRAGMA user_version").fetchone()[0] < 5:
+    # Which part of the bot took each action (word filter, AI, media scan...).
+    if "source" not in {r[1] for r in db.execute("PRAGMA table_info(filter_log)")}:
+        db.execute("ALTER TABLE filter_log ADD COLUMN source TEXT")
+    db.execute("PRAGMA user_version=5")
 
 
 # New chats get the filters' current defaults explicitly: SQLite can't change a column's
@@ -540,10 +547,11 @@ def message_text(msg) -> str:
     return "\n".join(p for p in parts if p)
 
 
-def log_filter(chat_id, uid, name, category, rule, action, text="") -> None:
+def log_filter(chat_id, uid, name, category, rule, action, text="", source="") -> None:
     db.execute(
-        "INSERT INTO filter_log VALUES(?,?,?,?,?,?,?,?)",
-        (chat_id, uid, name, category, rule, action, (text or "")[:160], time.time()),
+        "INSERT INTO filter_log(chat_id, user_id, name, category, rule, action, snippet, ts, source) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (chat_id, uid, name, category, rule, action, (text or "")[:160], time.time(), source),
     )
 
 
@@ -591,7 +599,8 @@ async def promo_signals(msg, context, text: str) -> list:
 
 
 async def punish(msg, context, uid: int, action: str, category: str, rule: str,
-                 text: str = "", mute_for: int = AUTO_MUTE, extra_ids=(), why: str = "Matched") -> bool:
+                 text: str = "", mute_for: int = AUTO_MUTE, extra_ids=(), why: str = "Matched",
+                 by: str = "filter") -> bool:
     """Remove the message and apply the penalty. Returns False if nothing could be done."""
     bot, chat_id = context.bot, msg.chat_id
     removed = await delete(bot, chat_id, msg.message_id)
@@ -628,7 +637,8 @@ async def punish(msg, context, uid: int, action: str, category: str, rule: str,
         log.warning("auto-%s failed in %s: %s", action, chat_id, e)
         outcome += " <i>(Penalty not applied — check my admin rights.)</i>"
     name = msg.from_user.first_name if msg.from_user and not msg.sender_chat else msg.sender_chat.title
-    log_filter(chat_id, uid, name, category, rule, action, text)
+    log_filter(chat_id, uid, name, category, rule, action, text, by)
+    log_action(msg, uid, action, category, rule, by, why)
     await notify(
         bot,
         chat_id,
@@ -719,7 +729,8 @@ async def ai_review(msg, context, s, uid: int, reported: bool = False, flagged=N
     if verdict is None:
         if flagged and fallback_ok(flagged[1]):
             action, hit = flagged
-            return await punish(msg, context, uid, action, hit.category, hit.rule, message_text(msg))
+            return await punish(msg, context, uid, action, hit.category, hit.rule, message_text(msg),
+                                by="filter (AI gave no answer)")
         return False
     hit = verdict.hit(text)
     if not hit:
@@ -728,7 +739,12 @@ async def ai_review(msg, context, s, uid: int, reported: bool = False, flagged=N
     if not action:
         return False
     action = _ai_cap(action)
-    return await punish(msg, context, uid, action, hit.category, hit.rule, text, why="Reason")
+    return await punish(msg, context, uid, action, hit.category, hit.rule, text, why="Reason",
+                        by=AI_SOURCE.get(verdict.source, "AI"))
+
+
+AI_SOURCE = {"local": "AI (local model)",
+             "claude": "AI (confirmed by Claude)" if ai_mod.BACKEND == "both" else "AI (Claude)"}
 
 
 def _ai_cap(action: str) -> str:
@@ -814,9 +830,13 @@ async def media_verdict(msg, s, context, force: bool = False):
     want = {"gore", "drugs"} & checks
     if "nsfw" in checks:
         want |= {"nudity", "explicit"}
-    verdict = media_decision(await scan_media(msg, want), checks, drawn=bool(sticker))
+    scores = await scan_media(msg, want)
+    verdict = media_decision(scores, checks, drawn=bool(sticker))
     if not verdict:
         return None
+    if len(_media_scores) > 500:
+        _media_scores.clear()
+    _media_scores[(msg.chat_id, msg.message_id)] = scores
     kind, reason, score = verdict
     if kind == "nsfw" and sticker and sticker.set_name and score >= PACK_LEARN_SCORE:
         db.execute(
@@ -874,12 +894,14 @@ async def explicit_strike(msg, context, s, uid: int, verdict, admin: bool = Fals
             _media_removals.pop((chat_id, uid), None)
             db.execute("DELETE FROM strikes WHERE chat_id=? AND user_id=?", (chat_id, uid))
             await punish(msg, context, uid, "ban", kind,
-                         f"{reason} · {recent} removed posts in {MEDIA_SPAM_WINDOW // 60} min")
+                         f"{reason} · {recent} removed posts in {MEDIA_SPAM_WINDOW // 60} min",
+                         by=media_source(reason))
             return
     if msg.sender_chat or not limit or admin or not confirmed_nudity(reason):
         if await delete(bot, chat_id, msg.message_id) and notice_due(chat_id, uid):
             await notify(bot, chat_id, notice)
-        log_filter(chat_id, uid, "", kind, reason, "delete")
+        log_filter(chat_id, uid, "", kind, reason, "delete", source=media_source(reason))
+        log_action(msg, uid, "delete", kind, reason, media_source(reason))
         return
     now = time.time()
     db.execute("INSERT INTO strikes VALUES(?,?,?)", (chat_id, uid, now))
@@ -889,7 +911,8 @@ async def explicit_strike(msg, context, s, uid: int, verdict, admin: bool = Fals
     ).fetchone()[0]
     if count >= limit:
         db.execute("DELETE FROM strikes WHERE chat_id=? AND user_id=?", (chat_id, uid))
-        await punish(msg, context, uid, "ban", kind, f"{reason} · strike {count} of {limit}")
+        await punish(msg, context, uid, "ban", kind, f"{reason} · strike {count} of {limit}",
+                     by=media_source(reason))
         return
     if await delete(bot, chat_id, msg.message_id):
         await notify(
@@ -897,7 +920,185 @@ async def explicit_strike(msg, context, s, uid: int, verdict, admin: bool = Fals
             chat_id,
             notice + f"\n<i>Strike {count} of {limit} — reaching {limit} within 24h means a ban.</i>",
         )
-    log_filter(chat_id, uid, msg.from_user.first_name, kind, reason, "delete")
+    log_filter(chat_id, uid, msg.from_user.first_name, kind, reason, "delete", source=media_source(reason))
+    log_action(msg, uid, "delete", kind, f"{reason} · strike {count} of {limit}", media_source(reason))
+
+
+def media_source(reason: str) -> str:
+    return "sticker pack list" if "pack" in reason else "media scan"
+
+
+# ------------------------------------------------------------------ log channel
+# A chat can name a channel (/logchannel) that gets a record of every automatic action -
+# who, what, why, which part of the bot decided, and the message itself - so admins can
+# spot mistakes, plus a daily report.
+LOG_TZ = timezone(timedelta(hours=5, minutes=30))  # India time for timestamps and the report
+DAILY_REPORT_AT = dtime(23, 55, tzinfo=LOG_TZ)
+_log_task = None
+_log_queue = None  # asyncio.Queue of posts, sent one by one to stay under Telegram's limits
+_log_dropped: dict = {}  # chat -> posts skipped because too many piled up at once
+_media_scores: dict = {}  # (chat, message) -> media scan scores, kept for the log post
+SCORE_LABELS = (("nudity", "NudeNet"), ("explicit", "porn classifier"), ("porn", "CLIP porn"),
+                ("gore", "gore"), ("drugs", "drugs"))
+PROOF_KINDS = {"drugs", "gore"}  # media re-posted (behind a spoiler) so admins can check it
+
+
+def media_desc(msg) -> str:
+    if msg.sticker:
+        st = msg.sticker
+        desc = f"sticker {st.emoji or ''}".strip()
+        if st.set_name:
+            desc += f' from <a href="https://t.me/addstickers/{st.set_name}">{html.escape(st.set_name)}</a>'
+        return desc
+    for attr, name in (("photo", "photo"), ("video", "video"), ("animation", "GIF"),
+                       ("video_note", "video message"), ("voice", "voice message"),
+                       ("audio", "audio"), ("document", "file")):
+        if getattr(msg, attr, None):
+            return name
+    return ""
+
+
+def _proof_media(msg):
+    """(send method, file id, can blur) for media worth re-posting in the log, else None."""
+    if msg.photo:
+        return "send_photo", msg.photo[-1].file_id, True
+    if msg.animation:
+        return "send_animation", msg.animation.file_id, True
+    if msg.video:
+        return "send_video", msg.video.file_id, True
+    if msg.sticker:
+        return "send_sticker", msg.sticker.file_id, False
+    return None
+
+
+def log_action(msg, uid: int, action: str, category: str, rule: str, by: str, why: str = "Matched") -> None:
+    """Queue a record of an automatic action for the chat's log channel (if it has one)."""
+    target = settings(msg.chat_id)["log_chat"]
+    scores = _media_scores.pop((msg.chat_id, msg.message_id), None)
+    if not target:
+        return
+    u = msg.from_user
+    who = mention_of(msg) + f" · <code>{uid}</code>"
+    if u and u.username and not msg.sender_chat:
+        who += f" · @{html.escape(u.username)}"
+    when = datetime.now(LOG_TZ).strftime("%d %b %H:%M")
+    lines = [
+        f"{ACTION_ICON[action]} <b>{action.capitalize()}</b> · {html.escape(category_label(category))}",
+        f"👤 {who}",
+        f"🏠 {html.escape(msg.chat.title or str(msg.chat_id))} · {when}",
+        f"🔎 Decided by: <b>{html.escape(by)}</b>",
+        f"📌 {html.escape(why)}: {html.escape(rule)}",
+    ]
+    media = media_desc(msg)
+    if media:
+        lines.append(f"🖼 Media: {media}")
+    if scores:
+        shown = " · ".join(f"{label} {scores[k]:.2f}" for k, label in SCORE_LABELS if scores.get(k))
+        if shown:
+            lines.append(f"📊 Scores: {html.escape(shown)}")
+    text = message_text(msg)
+    if text:
+        lines.append(f"💬 Message:\n<blockquote>{html.escape(text[:1200])}</blockquote>")
+    r = msg.reply_to_message
+    if r and message_text(r):
+        lines.append(f"↩️ Replying to:\n<blockquote>{html.escape(message_text(r)[:300])}</blockquote>")
+    buttons = []
+    if action == "ban":
+        buttons.append(Btn("Lift ban", callback_data=f"lg:unban:{msg.chat_id}:{uid}"))
+    elif action == "mute":
+        buttons.append(Btn("Unmute", callback_data=f"lg:unmute:{msg.chat_id}:{uid}"))
+    markup = InlineKeyboardMarkup([buttons]) if buttons else None
+    # Explicit media is never copied: it could be illegal (minors) and the scores say enough.
+    proof = _proof_media(msg) if category in PROOF_KINDS else None
+    _queue_log(msg.chat_id, target, "\n".join(lines), markup, proof)
+
+
+def _queue_log(chat_id: int, target: int, text: str, markup=None, proof=None) -> None:
+    global _log_queue
+    if _log_queue is None:
+        _log_queue = asyncio.Queue(maxsize=60)
+    try:
+        _log_queue.put_nowait((chat_id, target, text, markup, proof))
+    except asyncio.QueueFull:  # a raid: keep the bot fast, the daily report still counts it
+        _log_dropped[chat_id] = _log_dropped.get(chat_id, 0) + 1
+
+
+def _seconds(value) -> float:
+    return value.total_seconds() if hasattr(value, "total_seconds") else float(value)
+
+
+async def log_worker(bot) -> None:
+    """Posts queued log records one at a time (channels accept ~20 posts a minute)."""
+    global _log_queue
+    if _log_queue is None:
+        _log_queue = asyncio.Queue(maxsize=60)
+    while True:
+        chat_id, target, text, markup, proof = await _log_queue.get()
+        dropped = _log_dropped.pop(chat_id, 0)
+        if dropped:
+            text += f"\n\n<i>{dropped} more actions came too fast to post here — they're in the daily report.</i>"
+        for _ in range(3):
+            try:
+                sent = await bot.send_message(target, text, parse_mode=ParseMode.HTML,
+                                              disable_web_page_preview=True, reply_markup=markup)
+                if proof:
+                    method, file_id, blur = proof
+                    extra = {"has_spoiler": True} if blur else {}
+                    await getattr(bot, method)(target, file_id, reply_to_message_id=sent.message_id, **extra)
+                break
+            except RetryAfter as e:
+                await asyncio.sleep(_seconds(e.retry_after) + 1)
+            except TelegramError as e:
+                log.warning("log channel post for %s failed: %s", chat_id, e)
+                break
+            except Exception:
+                log.exception("log channel post failed")
+                break
+        await asyncio.sleep(2.5)
+
+
+def summary_text(chat_id: int, title: str, hours: int = 24) -> str:
+    since = time.time() - hours * 3600
+    rows = db.execute("SELECT * FROM filter_log WHERE chat_id=? AND ts>?", (chat_id, since)).fetchall()
+    head = f"📊 <b>Report · {html.escape(title)}</b> · last {hours}h"
+    if not rows:
+        return head + "\n\nNo automatic actions."
+
+    def tally(key):
+        out = {}
+        for r in rows:
+            out[key(r)] = out.get(key(r), 0) + 1
+        return sorted(out.items(), key=lambda kv: -kv[1])
+
+    by_action = dict(tally(lambda r: r["action"]))
+    lines = [head, f"\nTotal: <b>{len(rows)}</b> · " + " · ".join(
+        f"{ACTION_ICON[a]} {a.capitalize()}s {by_action[a]}"
+        for a in ("ban", "mute", "warn", "delete") if by_action.get(a))]
+    lines.append("\n<b>Why</b>")
+    lines += [f"  • {html.escape(category_label(c))}: {n}" for c, n in tally(lambda r: r["category"])]
+    lines.append("\n<b>Decided by</b>")
+    lines += [f"  • {html.escape(src or 'filter')}: {n}" for src, n in tally(lambda r: r["source"] or "")]
+    bans = [r for r in rows if r["action"] == "ban"]
+    if bans:
+        lines.append("\n<b>Bans</b>")
+        for r in bans[-15:]:
+            lines.append(f"  • {link(r['user_id'], r['name'] or str(r['user_id']))} <code>{r['user_id']}</code> — "
+                         f"{html.escape(category_label(r['category']))}: {html.escape((r['rule'] or '')[:80])}")
+    top = [(u, n) for u, n in tally(lambda r: r["user_id"]) if n > 1][:5]
+    if top:
+        names = {r["user_id"]: r["name"] for r in rows if r["name"]}
+        lines.append("\n<b>Most actions against</b>")
+        lines += [f"  • {link(u, names.get(u) or str(u))} <code>{u}</code> ×{n}" for u, n in top]
+    return "\n".join(lines)
+
+
+async def daily_report(context: ContextTypes.DEFAULT_TYPE) -> None:
+    for row in db.execute("SELECT chat_id, log_chat FROM chats WHERE log_chat != 0").fetchall():
+        try:
+            title = (await context.bot.get_chat(row["chat_id"])).title or str(row["chat_id"])
+        except TelegramError:
+            title = str(row["chat_id"])
+        _queue_log(row["chat_id"], row["log_chat"], summary_text(row["chat_id"], title))
 
 
 # --------------------------------------------------------- message handlers
@@ -989,7 +1190,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ids, reason = flood
                 _activity.pop((chat_id, uid), None)
                 await punish(msg, context, uid, "mute", "flood", reason,
-                             mute_for=FLOOD_MUTE, extra_ids=ids)
+                             mute_for=FLOOD_MUTE, extra_ids=ids, by="flood control")
                 return
         if await enforce_content(msg, s, context, terms):
             return
@@ -2045,6 +2246,85 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply(msg, "\n".join(lines))
 
 
+LOGCHANNEL_HELP = (
+    "<b>Log channel</b> — I post every automatic ban, mute, warning and deletion there, with "
+    "the reason, what decided it and the message itself, plus a daily report at 23:55 (IST).\n\n"
+    "<b>Set up</b>\n"
+    "1. Make a <b>private</b> channel and add me as an admin with <i>Post messages</i>.\n"
+    "2. Here, send <code>/logchannel @channelname</code>, or <code>/logchannel -100…</code> (the "
+    "channel id), or forward any post from the channel here and reply to it with /logchannel.\n"
+    "Only an admin of the channel can link it. Stop with <code>/logchannel off</code>."
+)
+
+
+@admin_only
+async def cmd_logchannel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    args = context.args or []
+    bot = context.bot
+    if args and args[0].lower() == "off":
+        set_setting(msg.chat_id, "log_chat", 0)
+        return await reply(msg, "<b>Log channel switched off.</b>")
+    target = None
+    r = msg.reply_to_message
+    origin = r.forward_origin if r else None
+    if origin is not None and getattr(origin, "type", "") == "channel":
+        target = origin.chat.id
+    elif args:
+        arg = args[0].rsplit("/", 1)[-1]
+        if re.fullmatch(r"-100\d{5,}", arg):
+            target = int(arg)
+        elif re.fullmatch(r"@?\w{4,32}", arg):
+            target = "@" + arg.lstrip("@")
+    if target is None:
+        current = settings(msg.chat_id)["log_chat"]
+        status = "Not set."
+        if current:
+            try:
+                status = f"Posting to <b>{html.escape((await bot.get_chat(current)).title or str(current))}</b>."
+            except TelegramError:
+                status = f"Set to <code>{current}</code>, but I can't reach it — am I still an admin there?"
+        return await reply(msg, f"{LOGCHANNEL_HELP}\n\nNow: {status}", ttl=long_ttl(msg.chat_id))
+    try:
+        channel = await bot.get_chat(target)
+    except TelegramError:
+        return await reply(msg, "I can't find that channel. Add me to it as an admin first, then try again.")
+    if channel.type != "channel":
+        return await reply(msg, "That isn't a channel.")
+    if msg.sender_chat or not msg.from_user:
+        return await reply(msg, "Send this from your own account (not anonymously), so I can check "
+                                "that you're an admin of the channel.")
+    try:
+        member = await bot.get_chat_member(channel.id, msg.from_user.id)
+        allowed = member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+    except TelegramError:
+        return await reply(msg, "I can't check the channel's admins — make me an admin of the channel first.")
+    if not allowed:
+        return await reply(msg, "Only an admin of that channel can link it.")
+    try:
+        await bot.send_message(
+            channel.id,
+            f"✅ Linked to <b>{html.escape(msg.chat.title or str(msg.chat_id))}</b>.\n"
+            "Every automatic ban, mute, warning and deletion will be posted here with its reason "
+            "and the message, plus a daily report at 23:55 (IST).",
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError:
+        return await reply(msg, "I can't post in that channel — give me the <i>Post messages</i> right.")
+    set_setting(msg.chat_id, "log_chat", channel.id)
+    await reply(msg, f"<b>Log channel set:</b> {html.escape(channel.title or str(channel.id))}.")
+
+
+@admin_only
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    hours = 24
+    if context.args and context.args[0].rstrip("hd").isdigit():
+        n = int(context.args[0].rstrip("hd"))
+        hours = min(n * 24 if context.args[0].endswith("d") else n, 7 * 24) or 24
+    await reply(msg, summary_text(msg.chat_id, msg.chat.title or "this chat", hours), ttl=long_ttl(msg.chat_id))
+
+
 @admin_only
 async def cmd_filterlog(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
@@ -2367,6 +2647,8 @@ HELP_SECTIONS = {
         "/ai — AI moderation on/off (reads what the filters miss)\n"
         "/check <code>text</code> — see how a message would be treated\n"
         "/filterlog — recent automatic actions\n"
+        "/logchannel — post every automatic action (reason + message) to a channel, with a daily report\n"
+        "/stats <code>[24h|7d]</code> — what the bot did and why\n"
         "/blockpack — block the replied sticker's pack\n"
         "/unblockpack — allow a pack again\n"
         "/packs — list blocked packs",
@@ -2491,6 +2773,25 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _safe_edit(q, HELP_SECTIONS[parts[1]][1], back)
         return await q.answer()
 
+    if kind == "lg":  # undo buttons in a log channel act on the group they came from
+        action, gid, uid = parts[1], int(parts[2]), int(parts[3])
+        if settings(gid)["log_chat"] != chat.id:
+            return await q.answer("This channel isn't linked to that group any more.", show_alert=True)
+        if not await is_admin(context, gid, q.from_user.id, fresh=True):
+            return await q.answer("Only admins of the group can do that.", show_alert=True)
+        try:
+            if action == "unban":
+                await context.bot.unban_chat_member(gid, uid, only_if_banned=True)
+                done = "Ban lifted"
+            else:
+                await do_unmute(context.bot, gid, uid)
+                done = "Unmuted"
+        except TelegramError as e:
+            return await q.answer(f"Couldn't do that: {e}", show_alert=True)
+        who = link(q.from_user.id, q.from_user.first_name, q.from_user.username)
+        await _safe_edit(q, f"{q.message.text_html}\n\n<i>{done} by {who}.</i>")
+        return await q.answer(done)
+
     if not await is_admin(context, chat.id, q.from_user.id):
         return await q.answer("These controls are for chat admins.", show_alert=True)
 
@@ -2614,6 +2915,8 @@ ADMIN_COMMANDS = [
     ("ai", "AI moderation on/off"),
     ("check", "Test how the filters treat a message"),
     ("filterlog", "Recent automatic actions"),
+    ("logchannel", "Post every automatic action to a channel"),
+    ("stats", "What the bot did in the last 24h"),
     ("blockpack", "Block the replied sticker's pack"),
     ("unblockpack", "Allow a sticker pack again"),
     ("packs", "List blocked sticker packs"),
@@ -2663,6 +2966,8 @@ async def post_init(app: Application):
     """Publish the '/' command menus: a full list for admins, a short one for members."""
     # Load the explicit-media model now, in the background, so the first scan isn't slow.
     asyncio.get_running_loop().run_in_executor(None, vision.load)
+    global _log_task
+    _log_task = asyncio.get_running_loop().create_task(log_worker(app.bot))
     as_commands = lambda items: [BotCommand(c, d) for c, d in items]  # noqa: E731
     bot = app.bot
     await bot.set_my_commands(as_commands(PRIVATE_COMMANDS), scope=BotCommandScopeAllPrivateChats())
@@ -2719,6 +3024,8 @@ def main():
         **{(FILTER_COMMANDS[cat],): _filter_command(cat) for cat in automod.CATEGORIES},
         ("check",): cmd_check,
         ("filterlog",): cmd_filterlog,
+        ("logchannel", "setlog"): cmd_logchannel,
+        ("stats", "summary"): cmd_stats,
         ("blockpack",): cmd_blockpack,
         ("unblockpack",): cmd_unblockpack,
         ("packs",): cmd_packs,
@@ -2765,6 +3072,7 @@ def main():
     )
 
     app.job_queue.run_repeating(sweep, interval=3, first=3)
+    app.job_queue.run_daily(daily_report, time=DAILY_REPORT_AT)
     log.info("Bot started")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
