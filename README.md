@@ -281,6 +281,33 @@ Sirf wahi messages Anthropic ko jaate hain jinhe local model delete karna chahta
 credit khatam hote hi Claude ruk jaata hai, bot local model se chalta rehta hai, aur kabhi apne aap
 paisa nahi katega.
 
+## Music player (/play, /vplay) — optional
+
+`./music.sh` [TgMusicBot](https://github.com/AshokShau/TgMusicBot) (GPL-3.0) ko isi VPS par
+**alag bot** ki tarah chalata hai — apne container, apne MongoDB ke saath. Edit-guard bot pe koi
+asar nahi padta.
+
+Chahiye:
+1. **Naya bot token** — @BotFather se ek naya bot banao (ek token do programs share nahi kar sakte).
+2. **API_ID / API_HASH** — https://my.telegram.org → API development tools.
+3. **Assistant account** — ek *spare* Telegram account (number). Yahi voice chat join karke gaana
+   bajata hai. Login VPS par hi hota hai; session string kisi third-party bot se mat banwao.
+4. **OWNER_ID** — apni numeric Telegram id (@userinfobot se).
+
+```bash
+./music.sh setup     # sab poochta hai, assistant login (OTP), build + start
+./music.sh logs      # live logs
+./music.sh update    # naya build / restart
+./music.sh off       # music bot band (data rehta hai)
+```
+
+Phir music bot ko group mein admin banao, voice chat start karo, aur `/play song ka naam` ya
+`/vplay ...` bhejo. Sab secrets `music/.env` mein rehte hain (git mein nahi jaata).
+
+Dhyan do: video (`/vplay`) CPU khaata hai — local AI ke saath 4-core VPS par audio zyada smooth
+rahega. YouTube kabhi-kabhi VPS IPs block karta hai; tab `COOKIES_URL` chahiye (sirf throwaway
+Google account ki cookies, kabhi commit mat karna).
+
 ## Environment variables
 
 | Variable | Default | Matlab |
