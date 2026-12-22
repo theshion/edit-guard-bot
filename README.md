@@ -88,7 +88,7 @@ Ya `/automod` panel mein button daba ke: off → delete → warn → mute (24h) 
 | `/logchannel` | Har automatic action ek channel mein — reason aur message ke saath (neeche dekho) |
 | `/stats` / `/stats 7d` | Bot ne kya kiya aur kyu — kitne ban/mute/delete, kis wajah se, kisne decide kiya |
 | `/blockpack` | Sticker par reply karo — poora pack block |
-| `/unblockpack` | Pack wapas allow |
+| `/unblockpack` | Pack hamesha ke liye allow |
 | `/packs` | Blocked packs ki list |
 
 **Log channel:** bot har automatic ban, mute, warning aur delete ek channel mein post karta hai, taaki
@@ -99,7 +99,8 @@ spoiler ke peeche dobara post hoti hai taaki check kar sako. **Porn/nude media k
 (usme minors ho sakte hain — wo illegal hai): uski jagah ek **pixelated preview** (16 bade blocks,
 video ke 4 frames tak) aata hai — body ki koi detail nahi, par dikh jaata hai ki photo dukaan, cartoon
 ya insaan ki thi, yaani galat delete pakad sakte ho. Stickers ke liye pack ka link hi kaafi hai. Ban/mute wali post par
-**Lift ban / Unmute** button hai. Har raat 23:55 (IST) din ki report aati hai.
+**Lift ban / Unmute** button hai; sticker delete hua ho to **✅ Allow this sticker pack** — dabate hi
+pack hamesha ke liye allow (bot use dobara block ya learn nahi karega; `/blockpack` se phir block ho sakta hai). Har raat 23:55 (IST) din ki report aati hai.
 
 1. Ek **private** channel banao, bot ko admin banao (*Post messages* ke saath).
 2. Group mein: `/logchannel @channelname` — ya channel ki koi post group mein forward karke us par `/logchannel` reply karo.

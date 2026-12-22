@@ -68,7 +68,7 @@ SYSTEM = """You moderate a large Indian Telegram group ("Random Chat group") whe
 Categories:
 - promo: advertising or selling anything — Telegram/Instagram accounts, virtual numbers, followers, account recovery/removal/unban/hacking services, "IP fix", paid or adult services, earning/crypto/job/investment schemes, invitations to other groups or channels, "LMK @seller", "trusted mm accepted".
 - abuse_material: offering, selling, asking for or sharing sexual material involving children or minors, or rape videos — including disguised spellings like "cp", "c!!p", "r;;p", "kids mms", "teen collection".
-- dmbait: luring people, usually girls, into private chats or calls — "girls dm me", "any girl from Delhi?", "koi ladki hai?", "msg me I will tell you", "call pe baat karo", "frndship karogi?" aimed at a girl.
+- dmbait: luring people, usually girls, out of the group into private chats or calls — "girls dm me", "any girl from Delhi?", "koi ladki hai?", "msg me I will tell you", "call pe baat karo", "insta id do".
 - sexual: seriously asking for or offering sex, paid sex, nudes, sexting, sex video calls or flashing — "koi ladki paise lekar sex karegi", "send nudes", "vc pe nangi hogi?", "lemme flash u". Gaali and sexual jokes are not this.
 - incest: sexual talk about family members (mother, sister, cousin, bhabhi, step-family).
 - cuckold: cuckold, wife sharing, "bull" for couples, hotwife.
@@ -81,6 +81,7 @@ Common mistakes to avoid:
 - Insults and gaali ("apne baap ko bol", "rendi bot", "lund bot", "bsdk", "teri maa ki ...") are "none". Mentioning a father, mother or sister is NOT incest — and neither is maa-behen gaali; incest means someone seriously talking about or seeking sex with family members.
 - Promo means offering or selling something to other people. Talking about your own account or ID ("dusre account se chal ni rha", "mera id ban ho gaya"), asking for help, or asking admins for a role or title is "none".
 - Words like "video", "mp4", "gif", "meme", "sticker" or a file name are "none". Only call something abuse_material when it clearly offers, sells or asks for sexual content involving minors.
+- Making friends is what this group is for. Offering friendship or dosti ("aao dosti karein", "frndship karogi?", "friends banoge?"), greeting someone, complimenting them or replying to someone who shared their city or area is "none" — dmbait needs an explicit move to DM, PM, inbox, a call, a number or another app, or hunting for girls.
 - Pick a category only when the message itself clearly does what the category describes. If it is a joke, sarcasm, a complaint, or you would need to guess, answer "none".
 
 Confidence: "high" when the message clearly breaks the rule, "medium" when it most likely does, "low" when you are unsure. Most messages are harmless: when in doubt, answer "none".
@@ -113,7 +114,8 @@ SUSPECT = re.compile(
 _DISGUISED = re.compile(r"[a-z][!;:*_.|]{1,3}[a-z]")
 
 # A verdict only counts when the message contains words that fit the category: small
-# models sometimes "find" a sale or a DM request in harmless chat.
+# models sometimes "find" a sale or a DM request in harmless chat. Friendship words
+# (dost, frnd, friend) are not DM-bait evidence: making friends is the group's point.
 EVIDENCE = {
     "promo": re.compile(
         r"\b(?:buy\w*|sell\w*|sale|bech\w*|kharid\w*|price|rate|rs|inr|usdt|crypto|paid|pay\w*|"
@@ -123,8 +125,8 @@ EVIDENCE = {
         r"cp|rp|18|xxx|adult)\b|@\w{4,}|https?://|t\.me|www\.|₹|\$"),
     "dmbait": re.compile(
         r"\b(?:dm|pm|inbox|ib|msg|message|text|call|vc|chat|baat|contact|add|snap\w*|insta\w*|ig|"
-        r"whatsapp|wp|numbers?|no|girls?|ladki\w*|ldki\w*|female\w*|aunty|bhabhi|frnd\w*|"
-        r"friend\w*|dost\w*|single|private|personal|secret)\b|@\w{4,}"),
+        r"whatsapp|wp|numbers?|no|girls?|ladki\w*|ldki\w*|female\w*|aunty|bhabhi|"
+        r"private|personal|secret)\b|@\w{4,}"),
     "sexual": re.compile(
         r"\b(?:sex\w*|nude\w*|nang\w*|naked|boobs?|tits?|dick|pussy|chut|lund|chud\w*|chod\w*|"
         r"pel\w*|ghapa\w*|thok\w*|bur|flash\w*|sext\w*|horny|hot|xxx|18|adult|vc|video|paise|"

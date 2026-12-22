@@ -1,5 +1,6 @@
 """Edit Guard Bot - edit protection, content control, NSFW filter and group moderation."""
 import asyncio
+import hashlib
 import html
 import logging
 import os
@@ -102,6 +103,7 @@ db.executescript(
     CREATE TABLE IF NOT EXISTS strikes(chat_id INTEGER, user_id INTEGER, ts REAL);
     CREATE TABLE IF NOT EXISTS bad_packs(
         chat_id INTEGER, pack TEXT, source TEXT, ts REAL, PRIMARY KEY(chat_id, pack));
+    CREATE TABLE IF NOT EXISTS pack_tokens(token TEXT PRIMARY KEY, pack TEXT);
     """
 )
 # Per-group settings. New columns are added automatically to existing databases.
@@ -812,12 +814,44 @@ async def pack_is_adult(bot, set_name: str) -> bool:
     return _pack_names[set_name]
 
 
-def pack_blocked(chat_id: int, set_name: str):
-    """-> who blocked the pack ('auto' when the bot learned it, else an admin id), or None."""
+# bad_packs.source: 'auto' (learned by the bot), 'admin' (/blockpack) or 'allowed' - an
+# admin vouched for the pack, so it is never blocked, learned or judged by its name again.
+ALLOWED = "allowed"
+
+
+def _pack_source(chat_id: int, set_name: str):
     row = db.execute(
         "SELECT source FROM bad_packs WHERE chat_id=? AND pack=?", (chat_id, set_name.lower())
     ).fetchone()
     return (row["source"] or "admin") if row else None
+
+
+def pack_blocked(chat_id: int, set_name: str):
+    """-> who blocked the pack ('auto' when the bot learned it, else 'admin'), or None."""
+    source = _pack_source(chat_id, set_name)
+    return None if source == ALLOWED else source
+
+
+def pack_allowed(chat_id: int, set_name: str) -> bool:
+    return _pack_source(chat_id, set_name) == ALLOWED
+
+
+def allow_pack(chat_id: int, set_name: str) -> bool:
+    """Mark a pack as safe for this chat. -> True if it was blocked before."""
+    was = pack_blocked(chat_id, set_name) is not None
+    db.execute(
+        "INSERT OR REPLACE INTO bad_packs VALUES(?,?,?,?)",
+        (chat_id, set_name.lower(), ALLOWED, time.time()),
+    )
+    _pack_names[set_name] = False
+    return was
+
+
+def pack_token(set_name: str) -> str:
+    """Short id for a pack name, so it fits in a button (callback data is 64 bytes max)."""
+    token = hashlib.sha1(set_name.lower().encode()).hexdigest()[:12]
+    db.execute("INSERT OR IGNORE INTO pack_tokens VALUES(?,?)", (token, set_name.lower()))
+    return token
 
 
 async def media_verdict(msg, s, context, force: bool = False):
@@ -827,7 +861,9 @@ async def media_verdict(msg, s, context, force: bool = False):
     """
     checks = {k for k in MEDIA_KINDS if s[k] or force}
     sticker = msg.sticker
-    if sticker and sticker.set_name:
+    if sticker and sticker.set_name and pack_allowed(msg.chat_id, sticker.set_name):
+        checks.discard("nsfw")  # an admin allowed this pack: only gore/drug checks stay
+    elif sticker and sticker.set_name:
         source = pack_blocked(msg.chat_id, sticker.set_name)
         if source:
             return "nsfw", LEARNED_PACK if source == "auto" else "blocked sticker pack"
@@ -1018,6 +1054,10 @@ def log_action(msg, uid: int, action: str, category: str, rule: str, by: str, wh
         buttons.append(Btn("Lift ban", callback_data=f"lg:unban:{msg.chat_id}:{uid}"))
     elif action == "mute":
         buttons.append(Btn("Unmute", callback_data=f"lg:unmute:{msg.chat_id}:{uid}"))
+    st = msg.sticker
+    if st and st.set_name and category == "nsfw":
+        buttons.append(Btn("✅ Allow this sticker pack",
+                           callback_data=f"lg:pack:{msg.chat_id}:{pack_token(st.set_name)}"))
     markup = InlineKeyboardMarkup([buttons]) if buttons else None
     # Explicit media is never copied: it could be illegal (minors). A coarse mosaic is
     # enough to spot a false alarm without passing the picture on.
@@ -1510,9 +1550,13 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("<i>Some models aren't installed — rebuild with ./update.sh.</i>")
     if target.sticker and target.sticker.set_name:
         name = target.sticker.set_name
-        source = pack_blocked(msg.chat_id, name)
-        state = ("auto-blocked (/unblockpack to allow)" if source == "auto" else "blocked") if source else (
-            "adult name" if await pack_is_adult(context.bot, name) else "ok")
+        source = _pack_source(msg.chat_id, name)
+        if source == ALLOWED:
+            state = "allowed by an admin"
+        elif source:
+            state = "auto-blocked (/unblockpack to allow)" if source == "auto" else "blocked"
+        else:
+            state = "adult name" if await pack_is_adult(context.bot, name) else "ok"
         lines.append(f"Sticker pack <code>{html.escape(name)}</code>: {state}")
     outcome = f"would be removed ({MEDIA_KINDS[verdict[0]]})" if verdict else "would stay"
     lines.append(f"\nResult with this chat's settings: <b>{outcome}</b>")
@@ -2398,15 +2442,12 @@ async def cmd_unblockpack(update: Update, context: ContextTypes.DEFAULT_TYPE):
     name = _pack_arg(msg, context.args)
     if not name:
         return await reply(msg, "Reply to a sticker or give the pack name, e.g. <code>/unblockpack CuteCats</code>.")
-    gone = db.execute(
-        "DELETE FROM bad_packs WHERE chat_id=? AND pack=?", (msg.chat_id, name.lower())
-    ).rowcount
-    _pack_names[name] = False  # an admin vouched for it
+    gone = allow_pack(msg.chat_id, name)  # an admin vouched for it
     await reply(
         msg,
         f"<b>Sticker pack allowed.</b>\n<code>{html.escape(name)}</code> can be used again."
         if gone
-        else f"<code>{html.escape(name)}</code> wasn't blocked, but I'll no longer judge it by its name.",
+        else f"<code>{html.escape(name)}</code> wasn't blocked, but now I'll never block it or judge it by its name.",
     )
 
 
@@ -2414,7 +2455,8 @@ async def cmd_unblockpack(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_packs(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     rows = db.execute(
-        "SELECT pack, source FROM bad_packs WHERE chat_id=? ORDER BY ts DESC LIMIT 50", (msg.chat_id,)
+        "SELECT pack, source FROM bad_packs WHERE chat_id=? AND source!=? ORDER BY ts DESC LIMIT 50",
+        (msg.chat_id, ALLOWED),
     ).fetchall()
     if not rows:
         return await reply(msg, "No sticker packs are blocked. Reply to a sticker with /blockpack.")
@@ -2762,6 +2804,15 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------------------------------------------------------------- callbacks
+def _without_button(markup, data: str):
+    """The same keyboard minus the button that was just used (None when nothing is left)."""
+    if not markup:
+        return None
+    rows = [[b for b in row if b.callback_data != data] for row in markup.inline_keyboard]
+    rows = [r for r in rows if r]
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
 async def _safe_edit(q, text, markup=None):
     try:
         await q.edit_message_text(
@@ -2790,11 +2841,22 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await q.answer()
 
     if kind == "lg":  # undo buttons in a log channel act on the group they came from
-        action, gid, uid = parts[1], int(parts[2]), int(parts[3])
+        action, gid = parts[1], int(parts[2])
         if settings(gid)["log_chat"] != chat.id:
             return await q.answer("This channel isn't linked to that group any more.", show_alert=True)
         if not await is_admin(context, gid, q.from_user.id, fresh=True):
             return await q.answer("Only admins of the group can do that.", show_alert=True)
+        who = link(q.from_user.id, q.from_user.first_name, q.from_user.username)
+        if action == "pack":
+            row = db.execute("SELECT pack FROM pack_tokens WHERE token=?", (parts[3],)).fetchone()
+            if not row:
+                return await q.answer("I don't remember that pack any more - use /unblockpack.", show_alert=True)
+            allow_pack(gid, row["pack"])
+            await _safe_edit(q, f"{q.message.text_html}\n\n<i>✅ Pack <code>{html.escape(row['pack'])}</code> "
+                                f"allowed by {who} - its stickers won't be removed again.</i>",
+                             _without_button(q.message.reply_markup, q.data))
+            return await q.answer("Pack allowed")
+        uid = int(parts[3])
         try:
             if action == "unban":
                 await context.bot.unban_chat_member(gid, uid, only_if_banned=True)
@@ -2804,8 +2866,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 done = "Unmuted"
         except TelegramError as e:
             return await q.answer(f"Couldn't do that: {e}", show_alert=True)
-        who = link(q.from_user.id, q.from_user.first_name, q.from_user.username)
-        await _safe_edit(q, f"{q.message.text_html}\n\n<i>{done} by {who}.</i>")
+        await _safe_edit(q, f"{q.message.text_html}\n\n<i>{done} by {who}.</i>",
+                         _without_button(q.message.reply_markup, q.data))
         return await q.answer(done)
 
     if not await is_admin(context, chat.id, q.from_user.id):
