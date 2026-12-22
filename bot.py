@@ -11,6 +11,7 @@ import tempfile
 import time
 from collections import deque
 from datetime import datetime, time as dtime, timedelta, timezone
+from types import SimpleNamespace
 
 from telegram import (
     BotCommand,
@@ -45,7 +46,14 @@ log = logging.getLogger("editguard")
 DB_PATH = os.environ.get("DB_PATH", "bot.db")
 MAX_DELAY = 48 * 3600
 LOG_RETENTION = 48 * 3600  # how long message IDs are remembered for /purgeuser
-PACK_LEARN_SCORE = 0.7  # a sticker this explicit gets its whole pack blocked
+# One explicit-looking sticker never blocks its whole pack by itself. The bot first checks
+# up to PACK_SAMPLE stickers from the pack and blocks it only when at least PACK_MIN_BAD of
+# them (and PACK_BAD_SHARE of those checked) are explicit too. Mixed meme packs, baby and
+# cat packs stay usable; only the explicit stickers in them get removed one by one.
+PACK_SAMPLE = int(os.environ.get("PACK_SAMPLE", "12"))
+PACK_MIN_BAD = int(os.environ.get("PACK_MIN_BAD", "4"))
+PACK_BAD_SHARE = float(os.environ.get("PACK_BAD_SHARE", "0.4"))
+PACK_AUDIT_TTL = 7 * 24 * 3600  # a checked pack isn't checked again for a week
 # Stickers from a pack the bot blocked by itself are removed without a strike: the pack
 # may hold harmless stickers too, and nobody should be banned for those.
 LEARNED_PACK = "auto-blocked sticker pack"
@@ -56,9 +64,11 @@ MEDIA_MIN = {
     "drugs": float(os.environ.get("CLIP_DRUGS", "0.6")),
 }
 CORROBORATE = float(os.environ.get("NSFW_CORROBORATE", "0.5"))
-# Stickers are drawings, where the explicit classifier misfires (a blushing anime face
-# scored 0.8+). For them CLIP has to agree it looks pornographic, or NudeNet must fire.
-STICKER_CLIP = float(os.environ.get("STICKER_CLIP", "0.3"))
+# Stickers are drawings, memes and baby/pet photos, where every model misfires now and
+# then (a blushing anime face and a crying toddler both scored 0.8+). A sticker counts as
+# explicit only when two of the three models agree: NudeNet finds nudity, the classifier
+# scores MEDIA_MIN["explicit"]+, CLIP scores it STICKER_CLIP+ as porn.
+STICKER_CLIP = float(os.environ.get("STICKER_CLIP", "0.45"))
 STICKER_SOLO = 0.97  # classifier alone, only when CLIP isn't installed
 MAX_DOWNLOAD = 20_000_000  # bots can't download bigger files
 STRIKE_WINDOW = 24 * 3600
@@ -166,6 +176,11 @@ if db.execute("PRAGMA user_version").fetchone()[0] < 5:
     if "source" not in {r[1] for r in db.execute("PRAGMA table_info(filter_log)")}:
         db.execute("ALTER TABLE filter_log ADD COLUMN source TEXT")
     db.execute("PRAGMA user_version=5")
+if db.execute("PRAGMA user_version").fetchone()[0] < 6:
+    # Packs used to be blocked after a single flagged sticker, which caught baby, cat and
+    # meme packs. They are now blocked only after a check of the whole pack.
+    db.execute("DELETE FROM bad_packs WHERE source='auto'")
+    db.execute("PRAGMA user_version=6")
 
 
 # New chats get the filters' current defaults explicitly: SQLite can't change a column's
@@ -438,15 +453,18 @@ def media_decision(scores: dict, checks, drawn: bool = False) -> tuple:
     if "nsfw" in checks:
         # NudeNet alone mistakes doughnuts and apples for breasts: when the classifier is
         # installed it has to agree (CORROBORATE) before a NudeNet hit counts.
-        agrees = not scores.get("classifier") or scores.get("explicit", 0) >= CORROBORATE
-        if scores.get("nudity", 0) > 0 and agrees:
-            return "nsfw", "nudity", scores["nudity"]
-        explicit = scores.get("explicit", 0)
-        if explicit >= MEDIA_MIN["explicit"]:
-            if not drawn:
-                return "nsfw", "explicit content", explicit
-            porn = scores.get("porn")
-            if (porn is None and explicit >= STICKER_SOLO) or (porn is not None and porn >= STICKER_CLIP):
+        explicit, nude, porn = scores.get("explicit", 0), scores.get("nudity", 0), scores.get("porn")
+        if drawn:
+            votes = (nude > 0) + (explicit >= MEDIA_MIN["explicit"]) + (porn is not None and porn >= STICKER_CLIP)
+            if porn is None and explicit >= STICKER_SOLO:  # CLIP not installed
+                votes = 2
+            if votes >= 2:
+                return ("nsfw", "nudity", nude) if nude > 0 else ("nsfw", "explicit content", explicit)
+        else:
+            agrees = not scores.get("classifier") or explicit >= CORROBORATE
+            if nude > 0 and agrees:
+                return "nsfw", "nudity", nude
+            if explicit >= MEDIA_MIN["explicit"]:
                 return "nsfw", "explicit content", explicit
     if "gore" in checks and scores.get("gore", 0) >= MEDIA_MIN["gore"]:
         return "gore", "graphic violence", scores["gore"]
@@ -884,12 +902,81 @@ async def media_verdict(msg, s, context, force: bool = False):
         _media_scores.clear()
     _media_scores[(msg.chat_id, msg.message_id)] = scores
     kind, reason, score = verdict
-    if kind == "nsfw" and sticker and sticker.set_name and score >= PACK_LEARN_SCORE:
-        db.execute(
-            "INSERT OR IGNORE INTO bad_packs VALUES(?,?,?,?)",
-            (msg.chat_id, sticker.set_name.lower(), "auto", time.time()),
-        )
+    if kind == "nsfw" and sticker and sticker.set_name:
+        schedule_pack_audit(context.bot, msg.chat_id, sticker.set_name)
     return kind, reason
+
+
+# ------------------------------------------------------------- pack audits
+_pack_audits: dict = {}  # set name (lower) -> (time, blocked?, bad, checked)
+_audits_running: set = set()
+_audit_slot = asyncio.Semaphore(1)
+
+
+def schedule_pack_audit(bot, chat_id: int, set_name: str) -> None:
+    key = set_name.lower()
+    done = _pack_audits.get(key)
+    if key in _audits_running or pack_allowed(chat_id, set_name):
+        return
+    if done and time.time() - done[0] < PACK_AUDIT_TTL:
+        if done[1]:
+            _block_learned(chat_id, key)
+        return
+    _audits_running.add(key)
+    asyncio.get_running_loop().create_task(_audit_pack(bot, chat_id, set_name))
+
+
+def _block_learned(chat_id: int, key: str) -> None:
+    db.execute("INSERT OR IGNORE INTO bad_packs VALUES(?,?,?,?)", (chat_id, key, "auto", time.time()))
+
+
+def _sample(items: list, n: int) -> list:
+    if len(items) <= n:
+        return list(items)
+    step = len(items) / n
+    return [items[int(i * step)] for i in range(n)]
+
+
+async def _audit_pack(bot, chat_id: int, set_name: str) -> None:
+    """Scan a spread of the pack's stickers and block the pack only if many are explicit."""
+    key = set_name.lower()
+    try:
+        async with _audit_slot:
+            try:
+                pack = await bot.get_sticker_set(set_name)
+            except TelegramError as e:
+                log.info("pack audit of %s: %s", set_name, e)
+                return
+            bad = checked = 0
+            for st in _sample(list(pack.stickers), PACK_SAMPLE):
+                scores = await scan_media(SimpleNamespace(photo=None, sticker=st), ("nudity", "explicit"))
+                if not scores:
+                    continue
+                checked += 1
+                if media_decision(scores, {"nsfw"}, drawn=True):
+                    bad += 1
+            blocked = checked > 0 and bad >= PACK_MIN_BAD and bad / checked >= PACK_BAD_SHARE
+            if len(_pack_audits) > 2000:
+                _pack_audits.clear()
+            _pack_audits[key] = (time.time(), blocked, bad, checked)
+            log.info("pack audit %s: %d of %d explicit -> %s", set_name, bad, checked,
+                     "blocked" if blocked else "kept")
+            if blocked and not pack_allowed(chat_id, set_name):
+                _block_learned(chat_id, key)
+                target = settings(chat_id)["log_chat"]
+                if target:
+                    name = html.escape(set_name)
+                    _queue_log(chat_id, target,
+                               f"🚫 <b>Sticker pack auto-blocked</b>\n"
+                               f'📦 <a href="https://t.me/addstickers/{name}">{name}</a> · {html.escape(pack.title or '')}\n'
+                               f"🔎 Checked {checked} stickers from the pack: {bad} explicit.\n"
+                               "<i>Every sticker from it will now be removed (no strikes). Wrong? Tap below.</i>",
+                               InlineKeyboardMarkup([[Btn("✅ Allow this sticker pack",
+                                                          callback_data=f"lg:pack:{chat_id}:{pack_token(set_name)}")]]))
+    except Exception:
+        log.exception("pack audit of %s failed", set_name)
+    finally:
+        _audits_running.discard(key)
 
 
 def confirmed_nudity(reason: str) -> bool:

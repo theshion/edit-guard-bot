@@ -4,7 +4,7 @@ Telegram groups ke liye automated protection aur moderation bot.
 
 - **Edit protection** — edited message hata deta hai (turant ya delay ke baad) aur user ko batata hai
 - **Media timer** — photo, video, sticker, GIF, file, voice tay samay baad gayab
-- **Media filters** — porn (asli + cartoon/hentai), gore aur drugs wali photo / sticker / video / GIF apne aap hatata hai; video ke kai frames scan hote hain; NudeNet confirm kare tab strike, 3 strike = ban; porn sticker packs poore block
+- **Media filters** — porn (asli + cartoon/hentai), gore aur drugs wali photo / sticker / video / GIF apne aap hatata hai; video ke kai frames scan hote hain; NudeNet confirm kare tab strike, 3 strike = ban; porn sticker packs poore pack ki jaanch ke baad block
 - **Auto-moderation** — promotion/scam, DM baiting, incest, cuckold, sexual requests aur gande English words pakad kar delete / warn / mute / ban; har filter ka alag on/off
 - **Flood control** — sticker spam, message burst aur copy-paste repeat par 30 minute mute
 - **Content locks** — members ke links, forwards, files, videos, audio aur channel posts band
@@ -109,8 +109,13 @@ pack hamesha ke liye allow (bot use dobara block ya learn nahi karega; `/blockpa
 **Explicit media strikes:** sirf tab strike jab NudeNet nudity confirm kare (baaki explicit/gore/drugs media bas delete); 24 ghante mein 3 strike = ban
 
 **Media spam:** koi 10 minute mein 4 explicit ya gore media bheje (kisi bhi model ne pakda ho) to turant ban — ek-do galat delete se kisi aam member par ye nahi lagta. Drugs wala filter isme nahi ginta. Ek user ke liye "media removed" notice minute mein ek hi baar aata hai, taaki spam ke time chat notices se na bhare. `MEDIA_SPAM_LIMIT` env se number badlo (`0` = band).
-(`/settings` → Explicit filter se 2 / 3 / 5 / off). Jis sticker pack se explicit sticker aaye, wo pack
-us group mein apne aap block ho jaata hai; jin packs ke naam mein hi nsfw/porn/hentai/18+ jaisa ho, wo bhi.
+(`/settings` → Explicit filter se 2 / 3 / 5 / off). Sticker tabhi explicit maana jaata hai jab teen
+models (NudeNet, NSFW classifier, CLIP) mein se kam se kam **do** agree karein — baby, billi, meme wale stickers
+ek model ki galti se nahi hatte. Ek explicit sticker se poora pack block **nahi** hota: bot us pack ke 12
+stickers khud scan karta hai, aur pack tabhi block hota hai jab kam se kam 4 (aur 40%) explicit nikle. Mixed
+meme packs chalte rehte hain, unke sirf explicit stickers hatte hain. Pack block hone par log channel mein post
+aati hai (kitne check kiye, kitne explicit) aur **✅ Allow** button. Jin packs ke naam mein hi nsfw/porn/hentai/18+
+jaisa ho, wo seedha block.
 Shirtless ladke jaisi photos ab nahi hatti — male photo mein "breast" detection ke liye bahut zyada confidence chahiye.
 
 ### Content control
@@ -312,7 +317,8 @@ Music bot ab alag repo mein hai: https://github.com/theshion/mogger-music
 | `AI_MIN_CONFIDENCE` | `medium` (Claude) / `high` (local) | `high` = sirf pakka ho tab action |
 | `LOCAL_AI_URL` / `LOCAL_AI_MODEL` | — | `./ai-local.sh` khud set karta hai |
 | `MEDIA_SPAM_LIMIT` | `4` | Itne explicit/gore media 10 minute mein = ban (`0` = band) |
-| `STICKER_CLIP` | `0.3` | Sticker tabhi explicit maana jayega jab CLIP bhi itna porn samjhe (anime/cartoon galat pakadne se bachata hai) |
+| `STICKER_CLIP` | `0.45` | Sticker ke liye CLIP ka "porn" vote itne par ginta hai (do models agree hone chahiye) |
+| `PACK_SAMPLE` / `PACK_MIN_BAD` / `PACK_BAD_SHARE` | `12` / `4` / `0.4` | Pack block karne se pehle kitne stickers check, kitne explicit hone chahiye |
 
 ## Notes
 
