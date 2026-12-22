@@ -54,8 +54,10 @@ docker network create editguard-net >/dev/null 2>&1 || true
 docker rm -f editguard-ai >/dev/null 2>&1 || true
 # Leave one core for the bot itself when there are several.
 CORES=$(nproc); THREADS=$(( CORES > 2 ? CORES - 1 : CORES ))
+# A low CPU weight: the model may use idle cores, but voice-chat music (Mogger Music)
+# and the bot itself come first when the CPU is busy, so songs don't crackle.
 docker run -d --name editguard-ai --restart unless-stopped --network editguard-net \
-  --memory "$MEM" -v "$PWD/llm-models:/models:ro" "$IMAGE" \
+  --cpu-shares 256 --memory "$MEM" -v "$PWD/llm-models:/models:ro" "$IMAGE" \
   -m "/models/$FILE" -c 4096 --parallel 2 -t "$THREADS" --reasoning-budget 0 \
   --host 0.0.0.0 --port 8080 >/dev/null
 
