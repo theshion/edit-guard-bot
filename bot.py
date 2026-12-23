@@ -181,6 +181,11 @@ if db.execute("PRAGMA user_version").fetchone()[0] < 6:
     # meme packs. They are now blocked only after a check of the whole pack.
     db.execute("DELETE FROM bad_packs WHERE source='auto'")
     db.execute("PRAGMA user_version=6")
+if db.execute("PRAGMA user_version").fetchone()[0] < 7:
+    # Thirty seconds was too short to read a notice; a minute is now the shortest choice.
+    db.execute("UPDATE chats SET notice_ttl=? WHERE notice_ttl BETWEEN 1 AND ?",
+               (DEFAULT_NOTICE_TTL, DEFAULT_NOTICE_TTL - 1))
+    db.execute("PRAGMA user_version=7")
 
 
 # New chats get the filters' current defaults explicitly: SQLite can't change a column's
@@ -2021,7 +2026,7 @@ async def cmd_purge(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await bulk_delete(context.bot, msg.chat_id, ids)
     except TelegramError as e:
         return await fail(msg, e)
-    await notify(context.bot, msg.chat_id, "🧹 Cleanup finished.", ttl=5)
+    await notify(context.bot, msg.chat_id, "🧹 Cleanup finished.")
 
 
 @admin_only
@@ -2560,7 +2565,7 @@ SCOPES = (("user", "Members"), ("all", "Everyone"))
 CHOICES = {
     "edit_delay": ((0, "Now"), (30, "30s"), (60, "1m"), (120, "2m"), (300, "5m"), (600, "10m")),
     "media_delay": ((0, "Never"), (60, "1m"), (300, "5m"), (600, "10m"), (1800, "30m"), (3600, "1h")),
-    "notice_ttl": ((0, "Never"), (30, "30s"), (60, "1m"), (300, "5m")),
+    "notice_ttl": ((0, "Never"), (60, "1m"), (120, "2m"), (300, "5m")),
     "warn_limit": ((2, "2"), (3, "3"), (4, "4"), (5, "5")),
     "warn_action": (("mute", "Mute"), ("kick", "Remove"), ("ban", "Ban")),
     "edit_scope": SCOPES,
