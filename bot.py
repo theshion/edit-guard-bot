@@ -24,7 +24,7 @@ from telegram import (
 )
 from telegram import InlineKeyboardButton as Btn
 from telegram.constants import ChatMemberStatus, MessageEntityType, ParseMode
-from telegram.error import BadRequest, RetryAfter, TelegramError
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -114,6 +114,8 @@ db.executescript(
     CREATE TABLE IF NOT EXISTS bad_packs(
         chat_id INTEGER, pack TEXT, source TEXT, ts REAL, PRIMARY KEY(chat_id, pack));
     CREATE TABLE IF NOT EXISTS pack_tokens(token TEXT PRIMARY KEY, pack TEXT);
+    CREATE TABLE IF NOT EXISTS bans(
+        chat_id INTEGER, user_id INTEGER, name TEXT, ts REAL, PRIMARY KEY(chat_id, user_id));
     """
 )
 # Per-group settings. New columns are added automatically to existing databases.
@@ -662,7 +664,7 @@ async def punish(msg, context, uid: int, action: str, category: str, rule: str,
             outcome = f"Message removed · muted for {fmt_duration(mute_for)}."
             markup = undo_button("Unmute", "unmute", uid)
         elif action == "ban":
-            await bot.ban_chat_member(chat_id, uid)
+            await do_ban(bot, chat_id, uid)
             outcome = "Message removed · banned."
             markup = undo_button("Lift ban", "unban", uid)
     except TelegramError as e:
@@ -1251,12 +1253,19 @@ async def daily_report(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 # --------------------------------------------------------- message handlers
 async def track(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Remember usernames (for @username lookups) and recent message IDs (for /purgeuser)."""
+    """Remember usernames (for @username lookups), recent message IDs (for /purgeuser) and bans."""
     u = update.effective_user
     if u and u.username:
         db.execute(
             "INSERT OR REPLACE INTO users VALUES(?,?,?)", (u.username.lower(), u.id, u.first_name)
         )
+    change = update.chat_member
+    if change:  # somebody was banned or unbanned, by me, an admin or another bot
+        who = change.new_chat_member.user
+        if change.new_chat_member.status == ChatMemberStatus.BANNED:
+            remember_ban(change.chat.id, who.id, who.first_name)
+        elif change.old_chat_member.status == ChatMemberStatus.BANNED:
+            forget_ban(change.chat.id, who.id)
     m = update.message
     if m and m.chat.type in ("group", "supergroup") and (m.sender_chat or m.from_user):
         uid = m.sender_chat.id if m.sender_chat else m.from_user.id
@@ -1773,9 +1782,32 @@ async def do_unmute(bot, chat_id, uid):
     await bot.restrict_chat_member(chat_id, uid, perms)
 
 
-async def do_kick(bot, chat_id, uid):
-    await bot.ban_chat_member(chat_id, uid)
+def remember_ban(chat_id: int, uid: int, name: str = None) -> None:
+    """Bots can't ask Telegram who is banned, so /unbanall needs a list of its own."""
+    db.execute(
+        "INSERT INTO bans VALUES(?,?,?,?) ON CONFLICT(chat_id, user_id) "
+        "DO UPDATE SET name=COALESCE(excluded.name, name), ts=excluded.ts",
+        (chat_id, uid, name, time.time()),
+    )
+
+
+def forget_ban(chat_id: int, uid: int) -> None:
+    db.execute("DELETE FROM bans WHERE chat_id=? AND user_id=?", (chat_id, uid))
+
+
+async def do_ban(bot, chat_id, uid, until=None):
+    await bot.ban_chat_member(chat_id, uid, until_date=until)
+    remember_ban(chat_id, uid)
+
+
+async def do_unban(bot, chat_id, uid):
     await bot.unban_chat_member(chat_id, uid, only_if_banned=True)
+    forget_ban(chat_id, uid)
+
+
+async def do_kick(bot, chat_id, uid):
+    await do_ban(bot, chat_id, uid)
+    await do_unban(bot, chat_id, uid)
 
 
 def undo_button(label: str, action: str, uid: int):
@@ -1801,7 +1833,7 @@ async def _ban(update, context):
     seconds, rest = take_duration(rest)
     try:
         until = int(time.time()) + seconds if seconds else None
-        await context.bot.ban_chat_member(msg.chat_id, uid, until_date=until)
+        await do_ban(context.bot, msg.chat_id, uid, until)
     except TelegramError as e:
         await fail(msg, e)
         return False
@@ -1854,7 +1886,7 @@ async def apply_warn(bot, chat_id: int, uid: int, reason: str):
         return count, s["warn_limit"], None
     action = s["warn_action"]
     if action == "ban":
-        await bot.ban_chat_member(chat_id, uid)
+        await do_ban(bot, chat_id, uid)
     elif action == "kick":
         await do_kick(bot, chat_id, uid)
     else:
@@ -1914,14 +1946,203 @@ def _mod_command(action, also_delete: bool = False):
 @admin_only
 async def cmd_unban(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
+    if not msg.reply_to_message and [a.lower() for a in context.args or ()] == ["all"]:
+        return await ask_unban_all(msg, context)
     uid, name, _ = resolve_target(msg, context.args)
     if uid is None:
         return await reply(msg, NO_TARGET)
     try:
-        await context.bot.unban_chat_member(msg.chat_id, uid, only_if_banned=True)
+        await do_unban(context.bot, msg.chat_id, uid)
     except TelegramError as e:
         return await fail(msg, e)
     await reply(msg, f"<b>Ban lifted.</b>\n{link(uid, name)} is free to rejoin.")
+
+
+# ---- /unbanall: lift every ban in the chat
+UNBAN_BATCH = 5       # people looked up at the same time
+UNBAN_PAUSE = 0.35    # seconds a batch takes at least, to stay well below Telegram's limits
+UNBAN_REFRESH = 5     # seconds between updates of the progress message
+NO_BAN_RIGHT = "I need the \"Ban users\" admin permission for this."
+_unban_runs: dict = {}  # chat_id -> state of the running /unbanall
+
+
+async def can_ban(bot, chat_id: int, uid: int) -> bool:
+    """Owner, or an admin with the "Ban users" permission."""
+    m = await bot.get_chat_member(chat_id, uid)
+    return m.status == ChatMemberStatus.OWNER or (
+        m.status == ChatMemberStatus.ADMINISTRATOR and bool(m.can_restrict_members))
+
+
+def unban_candidates(chat_id: int) -> dict:
+    """-> {user id: name} of everybody who might be banned here, the recorded bans first."""
+    found: dict = {}
+    for sql, args in (
+        ("SELECT user_id, name FROM bans WHERE chat_id=? ORDER BY ts DESC", (chat_id,)),
+        ("SELECT user_id, name FROM filter_log WHERE chat_id=? AND action='ban'", (chat_id,)),
+        ("SELECT user_id, name FROM filter_log WHERE chat_id=?", (chat_id,)),
+        ("SELECT user_id, NULL AS name FROM msglog WHERE chat_id=?", (chat_id,)),
+        ("SELECT user_id, NULL AS name FROM warns WHERE chat_id=?", (chat_id,)),
+        ("SELECT user_id, name FROM users", ()),
+    ):
+        for r in db.execute(sql, args):
+            if r["user_id"] and r["user_id"] > 0:  # channels have negative ids
+                found[r["user_id"]] = found.get(r["user_id"]) or r["name"]
+    return found
+
+
+async def _patient(call):
+    """Run a Telegram call; wait when told to slow down, retry when the network fails."""
+    for attempt in range(4):
+        try:
+            return await call()
+        except RetryAfter as e:
+            await asyncio.sleep(_seconds(e.retry_after) + 1)
+        except BadRequest:
+            raise
+        except NetworkError:
+            await asyncio.sleep(1 + attempt)
+    return await call()
+
+
+async def ask_unban_all(msg, context) -> None:
+    bot, chat_id = context.bot, msg.chat_id
+    if chat_id in _unban_runs:
+        return await reply(msg, "I'm already lifting the bans in this chat.")
+    try:
+        if not await can_ban(bot, chat_id, bot.id):
+            return await reply(msg, NO_BAN_RIGHT)
+        # An anonymous admin is checked when the button is pressed.
+        if not msg.sender_chat and not await can_ban(bot, chat_id, msg.from_user.id):
+            return await reply(msg, "Only admins who may ban members can lift all bans.")
+    except TelegramError as e:
+        return await fail(msg, e)
+    people = len(unban_candidates(chat_id))
+    known = db.execute("SELECT COUNT(*) FROM bans WHERE chat_id=?", (chat_id,)).fetchone()[0]
+    await reply(
+        msg,
+        "<b>Lift every ban in this chat?</b>\n"
+        f"Bans on my list: {known}\n"
+        f"People I will check: {people}\n\n"
+        "Spammers and scammers become free to rejoin too. Nobody is added back by this: "
+        "everyone needs the group link again.",
+        InlineKeyboardMarkup([[Btn("Lift all bans", callback_data="ub:go"),
+                               Btn("Cancel", callback_data="ub:no")]]),
+        ttl=long_ttl(chat_id),
+    )
+
+
+@admin_only
+async def cmd_unbanall(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ask_unban_all(update.effective_message, context)
+
+
+async def unban_all(bot, chat_id: int, message_id: int, admin: str, title: str = "") -> None:
+    """Look up everybody I know and unban those who are banned; progress goes into the message."""
+    run = _unban_runs[chat_id]
+    stop = InlineKeyboardMarkup([[Btn("Stop", callback_data="ub:stop")]])
+    lifted, failed, checked, problem = [], 0, 0, ""
+
+    async def show(text, markup=None):
+        try:
+            await bot.edit_message_text(text, chat_id, message_id, parse_mode=ParseMode.HTML,
+                                        disable_web_page_preview=True, reply_markup=markup)
+            return True
+        except TelegramError as e:
+            log.info("unbanall: message not updated in %s: %s", chat_id, e)
+            return False
+
+    async def one(uid, name):
+        """-> name when a ban was lifted, else None"""
+        try:
+            m = await _patient(lambda: bot.get_chat_member(chat_id, uid))
+        except BadRequest as e:
+            if any(w in str(e).lower() for w in ("inaccessible", "chat not found", "admin", "rights")):
+                raise  # the chat is the problem, not this person
+            return None  # Telegram doesn't know this person here, so there is no ban
+        if m.status != ChatMemberStatus.BANNED:
+            forget_ban(chat_id, uid)
+            return None
+        await _patient(lambda: do_unban(bot, chat_id, uid))
+        return m.user.first_name or name or str(uid)
+
+    try:
+        people = list(unban_candidates(chat_id).items())
+        shown = 0.0
+        for i in range(0, len(people), UNBAN_BATCH):
+            if run["stop"] or problem:
+                break
+            if time.monotonic() - shown >= UNBAN_REFRESH:
+                shown = time.monotonic()
+                await show(f"<b>Lifting bans</b>\nChecked: {checked} of {len(people)}\n"
+                           f"Bans lifted: {len(lifted)}", stop)
+            batch = people[i:i + UNBAN_BATCH]
+            results = await asyncio.gather(*(one(*p) for p in batch), asyncio.sleep(UNBAN_PAUSE),
+                                           return_exceptions=True)
+            for (uid, _), res in zip(batch, results):
+                checked += 1
+                if isinstance(res, (Forbidden, BadRequest)):  # rights gone, or I was removed
+                    failed, problem = failed + 1, str(res)
+                elif isinstance(res, Exception):
+                    failed += 1
+                    log.warning("unbanall: %s in %s: %r", uid, chat_id, res)
+                elif res:
+                    lifted.append((uid, res))
+        head = "Stopped" if run["stop"] else "That didn't go through" if problem else "All done"
+        lines = [f"<b>{head}</b>", f"Bans lifted: {len(lifted)}",
+                 f"People checked: {checked} of {len(people)}"]
+        if failed:
+            lines.append(f"Couldn't check or unban: {failed}. Run /unbanall again later.")
+        if problem:
+            lines.append(f"Telegram said: <code>{html.escape(problem)}</code>")
+        if lifted:
+            lines.append("They can rejoin with the group link.")
+        text = "\n".join(lines) + f"\n\n<i>Started by {admin}</i>"
+        if await show(text):
+            if long_ttl(chat_id):
+                schedule(chat_id, message_id, long_ttl(chat_id), "notice")
+        else:
+            await notify(bot, chat_id, text, ttl=long_ttl(chat_id))
+        target = settings(chat_id)["log_chat"]
+        if target and lifted:
+            names = "\n".join(f"{html.escape(n[:40])} · <code>{uid}</code>" for uid, n in lifted[:40])
+            more = f"\nAnd {len(lifted) - 40} more" if len(lifted) > 40 else ""
+            _queue_log(chat_id, target, f"<b>All bans lifted</b> · {len(lifted)}\n"
+                       f"{html.escape(title or str(chat_id))} · by {admin}\n\n{names}{more}")
+    finally:
+        _unban_runs.pop(chat_id, None)
+
+
+async def on_unban_button(q, context, action: str) -> None:
+    chat = q.message.chat
+    if not await can_ban(context.bot, chat.id, q.from_user.id):
+        return await q.answer("Only admins who may ban members can do that.", show_alert=True)
+    if action == "stop":
+        run = _unban_runs.get(chat.id)
+        if run:
+            run["stop"] = True
+        else:  # I was restarted in the middle
+            await _safe_edit(q, "<b>Stopped</b>\nSend /unbanall to start again.")
+        return await q.answer("Stopping")
+    if action == "no":
+        await q.answer("Cancelled")
+        await q.message.delete()
+        return
+    if chat.id in _unban_runs:
+        return await q.answer("I'm already on it.")
+    _unban_runs[chat.id] = {"stop": False}
+    try:
+        if not await can_ban(context.bot, chat.id, context.bot.id):
+            _unban_runs.pop(chat.id, None)
+            return await q.answer(NO_BAN_RIGHT, show_alert=True)
+        await q.answer("Started")
+    except TelegramError:
+        _unban_runs.pop(chat.id, None)
+        raise
+    # The message must stay for as long as the work takes.
+    db.execute("DELETE FROM pending WHERE chat_id=? AND message_id=?", (chat.id, q.message.message_id))
+    who = link(q.from_user.id, q.from_user.first_name, q.from_user.username)
+    context.application.create_task(
+        unban_all(context.bot, chat.id, q.message.message_id, who, chat.title))
 
 
 @admin_only
@@ -2825,6 +3046,7 @@ HELP_SECTIONS = {
         "/ban <code>[time] [reason]</code> — ban\n"
         "/dban — ban and delete the replied message\n"
         "/unban — lift a ban\n"
+        "/unbanall — lift every ban in the chat\n"
         "/kick · /dkick — remove from the chat\n"
         "/mute <code>[time] [reason]</code> · /dmute — silence\n"
         "/unmute — lift a mute\n"
@@ -2951,7 +3173,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         uid = int(parts[3])
         try:
             if action == "unban":
-                await context.bot.unban_chat_member(gid, uid, only_if_banned=True)
+                await do_unban(context.bot, gid, uid)
                 done = "Ban lifted"
             else:
                 await do_unmute(context.bot, gid, uid)
@@ -3017,10 +3239,13 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     admin = link(q.from_user.id, q.from_user.first_name, q.from_user.username)
     try:
+        if kind == "ub":
+            return await on_unban_button(q, context, parts[1])
+
         if kind == "m":  # undo buttons under moderation notices
             action, uid = parts[1], int(parts[2])
             if action == "unban":
-                await context.bot.unban_chat_member(chat.id, uid, only_if_banned=True)
+                await do_unban(context.bot, chat.id, uid)
                 done = "Ban lifted"
             elif action == "unmute":
                 await do_unmute(context.bot, chat.id, uid)
@@ -3040,7 +3265,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if action == "mute":
                 await do_mute(context.bot, chat.id, uid)
             elif action == "ban":
-                await context.bot.ban_chat_member(chat.id, uid)
+                await do_ban(context.bot, chat.id, uid)
             elif action == "warn":
                 db.execute(
                     "INSERT INTO warns VALUES(?,?,?,?)", (chat.id, uid, "Flagged message", time.time())
@@ -3099,6 +3324,7 @@ ADMIN_COMMANDS = [
     ("ban", "Ban a member"),
     ("dban", "Ban a member and delete their message"),
     ("unban", "Lift a ban"),
+    ("unbanall", "Lift every ban in the chat"),
     ("kick", "Remove a member from the chat"),
     ("dkick", "Remove a member and delete their message"),
     ("mute", "Mute a member"),
@@ -3208,6 +3434,7 @@ def main():
         ("ban",): _mod_command(_ban),
         ("dban",): _mod_command(_ban, also_delete=True),
         ("unban",): cmd_unban,
+        ("unbanall", "unban_all"): cmd_unbanall,
         ("kick",): _mod_command(_kick),
         ("dkick",): _mod_command(_kick, also_delete=True),
         ("mute",): _mod_command(_mute),

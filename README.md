@@ -143,6 +143,7 @@ Blocklist yahan match karti hai: message text, caption, file ka naam, aur jis ch
 | `/ban [time] [reason]` | Ban (jaise `/ban 1d spam`) |
 | `/dban` | Ban + reply kiya hua message delete |
 | `/unban` | Ban hatao |
+| `/unbanall` | Group ke saare ban ek saath hatao (pehle confirm poochta hai; sirf "Ban users" permission wale admins) |
 | `/kick`, `/dkick` | Chat se nikalo (wapas aa sakta hai) |
 | `/mute [time] [reason]`, `/dmute` | Chup karao |
 | `/unmute` | Mute hatao |
